@@ -1,7 +1,7 @@
 # fure
 
-> A short form of *furet* (French for ferret). It watches, follows, and
-> unwinds what `curl | bash` just did to your system.
+> Short for *furet*. Watches, follows, and unwinds what `curl | bash`
+> just did to your system.
 
 A wrapper around `curl | bash`-style installers. Runs the install script
 under a syscall tracer, records every file it creates or modifies, and
