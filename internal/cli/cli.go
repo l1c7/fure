@@ -24,6 +24,7 @@ import (
 const usage = `fure — tracked curl|bash installer
 
 Usage:
+  fure version                     print the version and exit
   fure install <name> <url>        fetch + run under tracking
   fure install <name> --from FILE  run a local script instead
   fure list                        installed packages
@@ -66,6 +67,16 @@ Environment:
   FURE_MAX_BACKUP_MB     pre-image backup cap in MiB (default 100; 0 = unlimited)
 `
 
+// version is populated at startup by SetVersion; defaults to "dev".
+var version = "dev"
+
+// SetVersion lets cmd/fure/main.go thread the build-time version in.
+func SetVersion(v string) {
+	if v != "" {
+		version = v
+	}
+}
+
 func Run(args []string) error {
 	if len(args) == 0 {
 		fmt.Print(usage)
@@ -74,6 +85,9 @@ func Run(args []string) error {
 	switch args[0] {
 	case "-h", "--help", "help":
 		fmt.Print(usage)
+		return nil
+	case "version", "--version", "-version":
+		fmt.Println("fure", version)
 		return nil
 	case "install":
 		return cmdInstall(args[1:])
