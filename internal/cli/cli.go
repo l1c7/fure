@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -24,6 +25,7 @@ Usage:
   ferret install <name> --from FILE  run a local script instead
   ferret list                        installed packages
   ferret files <name>                files owned by a package
+  ferret which <path>                which package owns this path?
   ferret verify <name>               hash-check against the manifest
   ferret diff <name>                 show drift and missing files
   ferret uninstall <name>            remove CREATED files
@@ -65,6 +67,8 @@ func Run(args []string) error {
 		return cmdDiff(args[1:])
 	case "uninstall":
 		return cmdUninstall(args[1:])
+	case "which":
+		return cmdWhich(args[1:])
 	default:
 		return fmt.Errorf("unknown command %q (try `ferret help`)", args[0])
 	}
@@ -198,6 +202,62 @@ func cmdVerify(args []string) error {
 }
 
 func cmdDiff(args []string) error { return cmdVerify(args) }
+
+// cmdWhich scans every installed manifest for the given path. A path may be
+// owned by more than one package when installs share a file (completion
+// script, binary shim, etc.); the output lists each owner on its own line.
+func cmdWhich(args []string) error {
+	if len(args) == 0 {
+		return errors.New("which: missing <path>")
+	}
+	needle := args[0]
+	// Normalize: resolve against cwd if relative, strip trailing slashes.
+	if !filepath.IsAbs(needle) {
+		if abs, err := filepath.Abs(needle); err == nil {
+			needle = abs
+		}
+	}
+	needle = filepath.Clean(needle)
+
+	idx, err := manifest.LoadIndex()
+	if err != nil {
+		return err
+	}
+	var hits []struct {
+		Pkg  string
+		Op   manifest.FileOp
+		Mode string
+	}
+	for name := range idx.Packages {
+		m, err := manifest.Load(name)
+		if err != nil {
+			continue
+		}
+		for _, f := range m.Files {
+			if f.Path == needle {
+				hits = append(hits, struct {
+					Pkg  string
+					Op   manifest.FileOp
+					Mode string
+				}{name, f.Op, f.Mode})
+			}
+		}
+	}
+	if len(hits) == 0 {
+		fmt.Printf("no package owns %s\n", needle)
+		return nil
+	}
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "PACKAGE\tOP\tMODE\tPATH")
+	for _, h := range hits {
+		mode := h.Mode
+		if mode == "" {
+			mode = "-"
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", h.Pkg, h.Op, mode, needle)
+	}
+	return w.Flush()
+}
 
 func cmdUninstall(args []string) error {
 	positionals, flags := splitPositionalFlags(args, nil)

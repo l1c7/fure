@@ -32,6 +32,7 @@ type Report struct {
 	DirsKept        []string // created by install, left behind because non-empty
 	Restored        []string
 	SkippedModified []string
+	SkippedShared   []string // another package also owns this path; refuse to delete
 	Drift           []string
 	Missing         []string
 	Errors          []string
@@ -86,6 +87,10 @@ func Uninstall(opts Options) (*Report, error) {
 		return rep, errors.New("drift detected")
 	}
 
+	// Build a set of paths owned by *other* packages so shared files are
+	// kept in place instead of being deleted out from under another install.
+	otherOwners := otherPackageOwners(opts.Name)
+
 	// Process files deepest-first so parent dirs become empty before we rmdir.
 	var createdDirs []string
 	files := make([]manifest.File, len(m.Files))
@@ -99,6 +104,10 @@ func Uninstall(opts Options) (*Report, error) {
 		case manifest.Created:
 			if f.IsDir {
 				createdDirs = append(createdDirs, f.Path)
+				continue
+			}
+			if owners := otherOwners[f.Path]; len(owners) > 0 {
+				rep.SkippedShared = append(rep.SkippedShared, fmt.Sprintf("%s (also owned by %s)", f.Path, strings.Join(owners, ", ")))
 				continue
 			}
 			if opts.DryRun {
@@ -159,11 +168,15 @@ func Uninstall(opts Options) (*Report, error) {
 		}
 	}
 
-	// Prune created dirs bottom-up, only if empty.
+	// Prune created dirs bottom-up, only if empty and not shared.
 	sort.Slice(createdDirs, func(i, j int) bool {
 		return len(createdDirs[i]) > len(createdDirs[j])
 	})
 	for _, d := range createdDirs {
+		if owners := otherOwners[d]; len(owners) > 0 {
+			rep.SkippedShared = append(rep.SkippedShared, fmt.Sprintf("%s (dir, also owned by %s)", d, strings.Join(owners, ", ")))
+			continue
+		}
 		if opts.DryRun {
 			// In dry-run we optimistically count as prunable; may be inaccurate
 			// if other files prevent removal at real run time.
@@ -199,11 +212,17 @@ func Uninstall(opts Options) (*Report, error) {
 		verb = "would uninstall"
 	}
 	fmt.Fprintf(opts.Stdout,
-		"ferret: %s %q — %d files deleted, %d dirs pruned, %d dirs kept (non-empty), %d modified skipped, %d restored, %d errors\n",
+		"ferret: %s %q — %d files deleted, %d dirs pruned, %d dirs kept (non-empty), %d shared skipped, %d modified skipped, %d restored, %d errors\n",
 		verb, opts.Name,
 		len(rep.DeletedFiles), len(rep.PrunedDirs), len(rep.DirsKept),
-		len(rep.SkippedModified), len(rep.Restored), len(rep.Errors),
+		len(rep.SkippedShared), len(rep.SkippedModified), len(rep.Restored), len(rep.Errors),
 	)
+	if len(rep.SkippedShared) > 0 {
+		fmt.Fprintln(opts.Stdout, "shared paths left in place:")
+		for _, s := range rep.SkippedShared {
+			fmt.Fprintf(opts.Stdout, "  %s\n", s)
+		}
+	}
 
 	if len(rep.DirsKept) > 0 {
 		fmt.Fprintln(opts.Stdout, "directories kept (contained untracked files or modifieds):")
@@ -221,6 +240,32 @@ func Uninstall(opts Options) (*Report, error) {
 		fmt.Fprintf(opts.Stderr, "  error: %s\n", e)
 	}
 	return rep, nil
+}
+
+// otherPackageOwners scans every installed manifest except `self` and
+// returns a map from path -> package names that claim it. Used so an
+// uninstall of one package doesn't delete a file another install also uses.
+func otherPackageOwners(self string) map[string][]string {
+	out := map[string][]string{}
+	idx, err := manifest.LoadIndex()
+	if err != nil {
+		return out
+	}
+	for name := range idx.Packages {
+		if name == self {
+			continue
+		}
+		m, err := manifest.Load(name)
+		if err != nil {
+			continue
+		}
+		for _, f := range m.Files {
+			if f.Op == manifest.Created {
+				out[f.Path] = append(out[f.Path], name)
+			}
+		}
+	}
+	return out
 }
 
 func removeFile(path string) error {

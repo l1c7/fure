@@ -1,0 +1,120 @@
+// Package prescan snapshots a short list of "likely-modified" config files
+// under $HOME before the install runs, so the tracker has a trustworthy
+// pre-image for those paths even when the in-flight snapshot would lose the
+// race (openat O_RDWR + immediate rewrite-whole-file, etc.).
+//
+// Scope is deliberately small — shell rc + a handful of widely-used dotfiles.
+// Extending the list is cheap (one line in defaultPaths); the cost is one
+// stat and, for files that exist, one hash + one copy per entry at install
+// start.
+package prescan
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/ferret/ferret/internal/tracker"
+	"github.com/ferret/ferret/internal/util"
+)
+
+// Entry records a pre-install reference for one path.
+type Entry struct {
+	Path   string
+	Exists bool
+	SHA256 string
+	Mode   string
+	IsDir  bool
+	IsLink bool
+	// Backup is the relative filename under the manifest's backup dir
+	// where the pre-image bytes live. Empty if the file didn't exist or
+	// was a directory / link / unreadable.
+	Backup string
+}
+
+// defaultPaths lists the dotfiles pre-scanned by Run. Relative to $HOME.
+// Keep the set tight: every entry costs a stat regardless, and a hash+copy
+// when present. Shell rc files are the big win because installers love
+// appending to them.
+var defaultPaths = []string{
+	// bash
+	".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".profile",
+	// zsh
+	".zshrc", ".zshenv", ".zprofile", ".zlogin", ".zlogout",
+	// fish / nushell
+	".config/fish/config.fish",
+	".config/nushell/config.nu", ".config/nushell/env.nu",
+	// misc widely-touched
+	".inputrc",
+	".gitconfig",
+	".pam_environment",
+	".xinitrc", ".xsession", ".xsessionrc",
+}
+
+// Run snapshots each path in home. For every file that exists, it also
+// copies the content into backupDir with a sanitized filename so the
+// uninstaller can restore it later without worrying about the tracer race.
+//
+// A path that doesn't exist still gets an Entry (Exists=false). Having the
+// entry is what lets the tracker trust a later "file was created from
+// scratch" classification rather than racing a stat.
+func Run(home, backupDir string) (map[string]*Entry, error) {
+	if home == "" {
+		h, err := os.UserHomeDir()
+		if err != nil {
+			return nil, fmt.Errorf("prescan: resolve home: %w", err)
+		}
+		home = h
+	}
+	if err := os.MkdirAll(backupDir, 0o755); err != nil {
+		return nil, fmt.Errorf("prescan: backup dir: %w", err)
+	}
+
+	out := make(map[string]*Entry, len(defaultPaths))
+	used := map[string]int{}
+
+	for _, rel := range defaultPaths {
+		abs := filepath.Join(home, rel)
+		e := &Entry{Path: abs}
+
+		st, err := util.Stat(abs)
+		if err != nil {
+			out[abs] = e // Exists=false
+			continue
+		}
+		e.Exists = true
+		e.Mode = fmt.Sprintf("0%o", uint32(st.Mode))
+		e.IsDir = st.IsDir
+		e.IsLink = st.IsLink
+
+		if !st.IsDir && !st.IsLink {
+			if h, _ := util.SHA256File(abs); h != "" {
+				e.SHA256 = h
+			}
+			name := uniqueBackupName(abs, used)
+			dst := filepath.Join(backupDir, name)
+			if err := tracker.CopyFile(abs, dst); err == nil {
+				e.Backup = name
+			}
+		}
+		out[abs] = e
+	}
+	return out, nil
+}
+
+// uniqueBackupName produces a filename for one path inside backupDir.
+// Same scheme as the tracker's in-flight snapshotter so manifest readers
+// don't need to know which code path produced the backup.
+func uniqueBackupName(path string, used map[string]int) string {
+	base := strings.ReplaceAll(strings.TrimPrefix(path, "/"), "/", "_")
+	if base == "" {
+		base = "root"
+	}
+	n := used[base]
+	used[base] = n + 1
+	if n == 0 {
+		return base
+	}
+	return fmt.Sprintf("%s.%d", base, n)
+}

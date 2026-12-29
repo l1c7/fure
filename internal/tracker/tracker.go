@@ -34,6 +34,11 @@ type touched struct {
 	preStat   *util.StatInfo
 	backup    string // relative name inside backupDir, if copied
 
+	// prescanned marks paths whose pre-image was captured by the prescan
+	// pass before the install ran. For those, the in-flight snapshot
+	// function short-circuits and the backup is trusted (no race).
+	prescanned bool
+
 	firstOp parser.Op // the first event we saw for this path; drives classification
 }
 
@@ -43,6 +48,25 @@ type Options struct {
 	Stdout  io.Writer
 	Stderr  io.Writer
 	LogPath string
+
+	// Prescan maps absolute paths to their pre-install state (captured by
+	// package prescan). Entries cover the "likely-modified" config files
+	// the tracer race tends to clobber; any touched path present here is
+	// classified against this trusted baseline instead of the racy
+	// in-flight snapshot.
+	Prescan map[string]*PrescanEntry
+}
+
+// PrescanEntry is tracker's view of a prescan.Entry. Kept as a local type
+// so package tracker doesn't import prescan (would be a cycle; prescan
+// imports tracker for CopyFile).
+type PrescanEntry struct {
+	Exists bool
+	SHA256 string
+	Mode   string
+	IsDir  bool
+	IsLink bool
+	Backup string
 }
 
 type Result struct {
@@ -113,8 +137,20 @@ func Run(opts Options, backupDir string) (*Result, error) {
 	usedBackupNames := map[string]int{}
 	var scratch []parser.Event
 
+	// Seed byPath with prescan entries so their pre-image data wins over
+	// any in-flight snapshot the tracer would otherwise take.
+	for path, pe := range opts.Prescan {
+		t := &touched{prescanned: true}
+		if pe.Exists {
+			t.preExists = true
+			t.preSHA = pe.SHA256
+			t.backup = pe.Backup
+		}
+		byPath[path] = t
+	}
+
 	snapshot := func(path string, t *touched) {
-		if t.preExists {
+		if t.prescanned || t.preExists {
 			return
 		}
 		st, err := util.Stat(path)
@@ -130,7 +166,6 @@ func Run(opts Options, backupDir string) (*Result, error) {
 		if h != "" {
 			t.preSHA = h
 		}
-		// Copy pre-image to backup dir. Best-effort; a copy failure is not fatal.
 		name := uniqueBackupName(path, usedBackupNames)
 		dst := filepath.Join(backupDir, name)
 		if err := CopyFile(path, dst); err == nil {
@@ -150,9 +185,12 @@ func Run(opts Options, backupDir string) (*Result, error) {
 			}
 			t, ok := byPath[ev.Path]
 			if !ok {
-				t = &touched{firstOp: ev.Op}
+				t = &touched{}
 				byPath[ev.Path] = t
 				snapshot(ev.Path, t)
+			}
+			if t.firstOp == "" {
+				t.firstOp = ev.Op
 			}
 		}
 	}
@@ -209,10 +247,11 @@ func Run(opts Options, backupDir string) (*Result, error) {
 			if h, _ := util.SHA256File(path); h != "" {
 				f.PostSHA256 = h
 			}
-			if f.PreSHA256 != "" && f.PreSHA256 == f.PostSHA256 {
-				// The snapshot copy raced with the install and captured the
-				// post-write content. The backup file on disk is not the real
-				// pre-image; make that explicit and remove the useless copy.
+			if f.PreSHA256 != "" && f.PreSHA256 == f.PostSHA256 && !t.prescanned {
+				// The in-flight snapshot copy raced with the install and
+				// captured the post-write content. Prescan-backed entries
+				// don't hit this branch — their pre-image was taken before
+				// the install started.
 				f.BackupUnreliable = true
 				if t.backup != "" {
 					os.Remove(filepath.Join(backupDir, t.backup))

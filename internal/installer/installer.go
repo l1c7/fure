@@ -15,6 +15,7 @@ import (
 
 	"github.com/ferret/ferret/internal/manifest"
 	"github.com/ferret/ferret/internal/paths"
+	"github.com/ferret/ferret/internal/prescan"
 	"github.com/ferret/ferret/internal/tracker"
 	"github.com/ferret/ferret/internal/uninstaller"
 	"github.com/ferret/ferret/internal/util"
@@ -91,10 +92,13 @@ func Install(opts Options) error {
 	}
 
 	// VirusTotal lookup (opt-in via FERRET_VT_API_KEY). Blocks the install
-	// only when verdict is malicious/suspicious AND user declines.
+	// only when verdict is malicious/suspicious AND user declines. When no
+	// key is set, print the GUI URL so the user can check manually.
 	if !opts.NoVT && scriptHash != "" {
 		apiKey := os.Getenv("FERRET_VT_API_KEY")
-		if apiKey != "" {
+		if apiKey == "" {
+			fmt.Fprintf(opts.Stdout, "ferret: VT not checked (no FERRET_VT_API_KEY). Check manually: https://www.virustotal.com/gui/file/%s\n", scriptHash)
+		} else {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			vtRes, _ := vt.Check(ctx, apiKey, scriptHash)
 			cancel()
@@ -137,12 +141,27 @@ func Install(opts Options) error {
 	logPath := filepath.Join(pkgDir, "install.log")
 	backupDir := manifest.BackupDir(opts.Name)
 
+	// Pre-scan shell-rc dotfiles before the install touches them. This gives
+	// us a race-free pre-image for the paths installers most often rewrite.
+	prescanMap, err := prescan.Run(os.Getenv("HOME"), backupDir)
+	if err != nil {
+		fmt.Fprintf(opts.Stderr, "ferret: prescan warning: %v (continuing)\n", err)
+	}
+	trackerPrescan := make(map[string]*tracker.PrescanEntry, len(prescanMap))
+	for p, e := range prescanMap {
+		trackerPrescan[p] = &tracker.PrescanEntry{
+			Exists: e.Exists, SHA256: e.SHA256, Mode: e.Mode,
+			IsDir: e.IsDir, IsLink: e.IsLink, Backup: e.Backup,
+		}
+	}
+
 	fmt.Fprintf(opts.Stdout, "ferret: running %s %s (tracking enabled)\n", shell, scriptPath)
 	res, err := tracker.Run(tracker.Options{
 		Command: []string{shell, scriptPath},
 		Stdout:  opts.Stdout,
 		Stderr:  opts.Stderr,
 		LogPath: logPath,
+		Prescan: trackerPrescan,
 	}, backupDir)
 	if err != nil {
 		return fmt.Errorf("tracker: %w", err)

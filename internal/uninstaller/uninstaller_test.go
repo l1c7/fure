@@ -179,6 +179,43 @@ func TestUninstallDryRun(t *testing.T) {
 	}
 }
 
+func TestSharedFileNotDeleted(t *testing.T) {
+	setupTempHome(t)
+	sandbox := t.TempDir()
+	shared := filepath.Join(sandbox, "shared.sh")
+	os.WriteFile(shared, []byte("x"), 0o644)
+
+	// Two packages claim the same path.
+	newPkg(t, "a", []manifest.File{{Path: shared, Op: manifest.Created}})
+	newPkg(t, "b", []manifest.File{{Path: shared, Op: manifest.Created}})
+
+	var out bytes.Buffer
+	rep, err := Uninstall(Options{Name: "a", Stdout: &out, Stderr: &out})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.SkippedShared) != 1 {
+		t.Fatalf("want 1 skipped-shared, got %+v", rep.SkippedShared)
+	}
+	if _, err := os.Stat(shared); err != nil {
+		t.Fatal("shared file should still exist")
+	}
+	if !strings.Contains(rep.SkippedShared[0], "b") {
+		t.Fatalf("skipped-shared should mention owner b: %q", rep.SkippedShared[0])
+	}
+	// Now uninstall b — no one else owns shared, so it should be removed.
+	rep2, err := Uninstall(Options{Name: "b", Stdout: &out, Stderr: &out})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep2.DeletedFiles) != 1 {
+		t.Fatalf("want 1 deleted after sole owner uninstalls, got %+v", rep2.DeletedFiles)
+	}
+	if _, err := os.Stat(shared); !os.IsNotExist(err) {
+		t.Fatal("shared should be gone after last owner removed")
+	}
+}
+
 func TestUninstallDrift(t *testing.T) {
 	setupTempHome(t)
 	sandbox := t.TempDir()
