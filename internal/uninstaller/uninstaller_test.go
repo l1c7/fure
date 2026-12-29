@@ -8,13 +8,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ferret/ferret/internal/manifest"
+	"github.com/l1c7/fure/internal/manifest"
 )
 
 func setupTempHome(t *testing.T) string {
 	t.Helper()
 	home := t.TempDir()
-	t.Setenv("FERRET_HOME", home)
+	t.Setenv("FURE_HOME", home)
 	return home
 }
 

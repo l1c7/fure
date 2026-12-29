@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ferret/ferret/internal/manifest"
-	"github.com/ferret/ferret/internal/uninstaller"
+	"github.com/l1c7/fure/internal/manifest"
+	"github.com/l1c7/fure/internal/uninstaller"
 )
 
 // skipWithoutStrace guards tests that need the real tracer.
@@ -22,14 +22,14 @@ func skipWithoutStrace(t *testing.T) {
 	}
 }
 
-// setupSandbox wires a fresh FERRET_HOME under a tempdir and allow-lists the
+// setupSandbox wires a fresh FURE_HOME under a tempdir and allow-lists the
 // sandbox prefix so the tracker records writes under it (tempdirs live in
 // /tmp which is in the default blacklist).
 func setupSandbox(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
-	t.Setenv("FERRET_HOME", filepath.Join(root, "ferret"))
-	t.Setenv("FERRET_ALLOW_PREFIXES", filepath.Join(root, "prefix"))
+	t.Setenv("FURE_HOME", filepath.Join(root, "fure"))
+	t.Setenv("FURE_ALLOW_PREFIXES", filepath.Join(root, "prefix"))
 	return root
 }
 

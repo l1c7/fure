@@ -1,4 +1,4 @@
-// Package ptracer is ferret's syscall-entry tracer. It replaces the strace
+// Package ptracer is fure's syscall-entry tracer. It replaces the strace
 // pipeline so pre-image snapshots happen BEFORE a traced syscall runs,
 // eliminating the race that strace -o (post-return reporting) imposes.
 //
@@ -30,9 +30,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ferret/ferret/internal/manifest"
-	"github.com/ferret/ferret/internal/paths"
-	"github.com/ferret/ferret/internal/util"
+	"github.com/l1c7/fure/internal/manifest"
+	"github.com/l1c7/fure/internal/paths"
+	"github.com/l1c7/fure/internal/util"
 )
 
 // Options mirrors tracker.Options, kept separate so package tracker can
@@ -307,9 +307,9 @@ type state struct {
 }
 
 // maxBackupBytes mirrors tracker.maxBackupBytes; kept local to avoid a
-// cycle. Returns 100 MiB by default; override with FERRET_MAX_BACKUP_MB.
+// cycle. Returns 100 MiB by default; override with FURE_MAX_BACKUP_MB.
 func maxBackupBytes() int64 {
-	if v := os.Getenv("FERRET_MAX_BACKUP_MB"); v != "" {
+	if v := os.Getenv("FURE_MAX_BACKUP_MB"); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
 		if err == nil {
 			return n * 1024 * 1024

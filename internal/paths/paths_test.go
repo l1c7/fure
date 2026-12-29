@@ -32,24 +32,24 @@ func TestBlacklistedSystemPaths(t *testing.T) {
 }
 
 func TestOwnDataDirBlacklisted(t *testing.T) {
-	t.Setenv("FERRET_HOME", "/opt/ferret-test")
-	if !IsBlacklisted("/opt/ferret-test/packages/foo/manifest.json") {
-		t.Fatal("ferret's own store should be blacklisted")
+	t.Setenv("FURE_HOME", "/opt/fure-test")
+	if !IsBlacklisted("/opt/fure-test/packages/foo/manifest.json") {
+		t.Fatal("fure's own store should be blacklisted")
 	}
-	if IsBlacklisted("/opt/ferret-test-other/x") {
+	if IsBlacklisted("/opt/fure-test-other/x") {
 		t.Fatal("prefix should be anchored at the slash boundary")
 	}
 }
 
 func TestLayoutPaths(t *testing.T) {
-	t.Setenv("FERRET_HOME", "/tmp/ferret-x")
-	if !strings.HasPrefix(PackagesDir(), "/tmp/ferret-x") {
+	t.Setenv("FURE_HOME", "/tmp/fure-x")
+	if !strings.HasPrefix(PackagesDir(), "/tmp/fure-x") {
 		t.Fatalf("PackagesDir: %s", PackagesDir())
 	}
-	if PackageDir("foo") != "/tmp/ferret-x/packages/foo" {
+	if PackageDir("foo") != "/tmp/fure-x/packages/foo" {
 		t.Fatalf("PackageDir: %s", PackageDir("foo"))
 	}
-	if IndexFile() != "/tmp/ferret-x/index.json" {
+	if IndexFile() != "/tmp/fure-x/index.json" {
 		t.Fatalf("IndexFile: %s", IndexFile())
 	}
 }

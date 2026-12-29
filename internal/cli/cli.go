@@ -11,28 +11,28 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/ferret/ferret/internal/installer"
-	"github.com/ferret/ferret/internal/manifest"
-	"github.com/ferret/ferret/internal/paths"
-	"github.com/ferret/ferret/internal/uninstaller"
-	"github.com/ferret/ferret/internal/util"
+	"github.com/l1c7/fure/internal/installer"
+	"github.com/l1c7/fure/internal/manifest"
+	"github.com/l1c7/fure/internal/paths"
+	"github.com/l1c7/fure/internal/uninstaller"
+	"github.com/l1c7/fure/internal/util"
 )
 
-const usage = `ferret — tracked curl|bash installer (codename)
+const usage = `fure — tracked curl|bash installer (codename)
 
 Usage:
-  ferret install <name> <url>        fetch + run under tracking
-  ferret install <name> --from FILE  run a local script instead
-  ferret list                        installed packages
-  ferret files <name>                files owned by a package
-  ferret which <path>                which package owns this path?
-  ferret verify <name>               hash-check against the manifest
-  ferret diff <name>                 show drift and missing files
-  ferret uninstall <name>            remove CREATED files
+  fure install <name> <url>        fetch + run under tracking
+  fure install <name> --from FILE  run a local script instead
+  fure list                        installed packages
+  fure files <name>                files owned by a package
+  fure which <path>                which package owns this path?
+  fure verify <name>               hash-check against the manifest
+  fure diff <name>                 show drift and missing files
+  fure uninstall <name>            remove CREATED files
       --restore-modified             also revert MODIFIED / resurrect DELETED
       --force                        proceed even if drift is detected
       --dry-run                      print the plan without touching anything
-  ferret gc                          remove orphaned package dirs with no index entry
+  fure gc                          remove orphaned package dirs with no index entry
       --yes                          delete without confirming
 
 Common flags for install:
@@ -40,13 +40,13 @@ Common flags for install:
   --review        page the script before running
   --yes           skip the confirmation prompt
   --force         reinstall over an existing package
-  --no-vt         skip VirusTotal check even if FERRET_VT_API_KEY is set
+  --no-vt         skip VirusTotal check even if FURE_VT_API_KEY is set
   --shell SHELL   interpreter (default: bash)
   --timeout DUR   kill the install if it exceeds DUR (e.g. 10m); 0 = unlimited
 
 Environment:
-  FERRET_HOME           override data dir (default: $XDG_DATA_HOME/ferret)
-  FERRET_VT_API_KEY     enables VirusTotal lookup before install
+  FURE_HOME           override data dir (default: $XDG_DATA_HOME/fure)
+  FURE_VT_API_KEY     enables VirusTotal lookup before install
 `
 
 func Run(args []string) error {
@@ -75,7 +75,7 @@ func Run(args []string) error {
 	case "gc":
 		return cmdGC(args[1:])
 	default:
-		return fmt.Errorf("unknown command %q (try `ferret help`)", args[0])
+		return fmt.Errorf("unknown command %q (try `fure help`)", args[0])
 	}
 }
 
@@ -89,7 +89,7 @@ func cmdInstall(args []string) error {
 	review := fs.Bool("review", false, "page the script before running")
 	yes := fs.Bool("yes", false, "skip confirmation")
 	force := fs.Bool("force", false, "reinstall over an existing package")
-	noVT := fs.Bool("no-vt", false, "skip VirusTotal check even if FERRET_VT_API_KEY is set")
+	noVT := fs.Bool("no-vt", false, "skip VirusTotal check even if FURE_VT_API_KEY is set")
 	shell := fs.String("shell", "bash", "interpreter")
 	timeout := fs.Duration("timeout", 0, "kill the install if it exceeds this (e.g. 10m, 2h); 0 = unlimited")
 	if err := fs.Parse(flags); err != nil {
@@ -283,7 +283,7 @@ func cmdWhich(args []string) error {
 	return w.Flush()
 }
 
-// cmdGC removes package dirs under $FERRET_HOME/packages/ that have no
+// cmdGC removes package dirs under $FURE_HOME/packages/ that have no
 // entry in index.json. These orphans are the residue of SIGKILLed or
 // externally-killed installs that bypassed our defer cleanup.
 func cmdGC(args []string) error {

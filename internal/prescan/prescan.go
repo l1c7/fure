@@ -15,8 +15,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/ferret/ferret/internal/tracker"
-	"github.com/ferret/ferret/internal/util"
+	"github.com/l1c7/fure/internal/tracker"
+	"github.com/l1c7/fure/internal/util"
 )
 
 // Entry records a pre-install reference for one path.

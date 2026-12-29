@@ -51,7 +51,7 @@ type Result struct {
 // without making a request.
 func Check(ctx context.Context, apiKey, sha256 string) (*Result, error) {
 	if apiKey == "" {
-		return &Result{Verdict: VerdictUnavailable, Reason: "no API key set (FERRET_VT_API_KEY)"}, nil
+		return &Result{Verdict: VerdictUnavailable, Reason: "no API key set (FURE_VT_API_KEY)"}, nil
 	}
 	if len(sha256) != 64 {
 		return nil, fmt.Errorf("vt: invalid sha256 length %d", len(sha256))

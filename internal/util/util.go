@@ -10,7 +10,7 @@ import (
 	"strconv"
 )
 
-// SudoUserIDs returns (uid, gid, ok) for SUDO_USER when ferret is running
+// SudoUserIDs returns (uid, gid, ok) for SUDO_USER when fure is running
 // as root via sudo. Returns ok=false when we're not root, there's no
 // SUDO_USER, or the lookup fails.
 func SudoUserIDs() (int, int, bool) {

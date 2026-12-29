@@ -17,13 +17,13 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ferret/ferret/internal/manifest"
-	"github.com/ferret/ferret/internal/paths"
-	"github.com/ferret/ferret/internal/prescan"
-	"github.com/ferret/ferret/internal/tracker"
-	"github.com/ferret/ferret/internal/uninstaller"
-	"github.com/ferret/ferret/internal/util"
-	"github.com/ferret/ferret/internal/vt"
+	"github.com/l1c7/fure/internal/manifest"
+	"github.com/l1c7/fure/internal/paths"
+	"github.com/l1c7/fure/internal/prescan"
+	"github.com/l1c7/fure/internal/tracker"
+	"github.com/l1c7/fure/internal/uninstaller"
+	"github.com/l1c7/fure/internal/util"
+	"github.com/l1c7/fure/internal/vt"
 )
 
 type Options struct {
@@ -62,7 +62,7 @@ func Install(opts Options) error {
 		if !opts.Force {
 			return fmt.Errorf("install: package %q already exists; pass --force to reinstall", opts.Name)
 		}
-		fmt.Fprintf(opts.Stdout, "ferret: %q exists — uninstalling before reinstall\n", opts.Name)
+		fmt.Fprintf(opts.Stdout, "fure: %q exists — uninstalling before reinstall\n", opts.Name)
 		if _, err := uninstaller.Uninstall(uninstaller.Options{
 			Name:   opts.Name,
 			Force:  true, // ignore drift during a reinstall
@@ -106,16 +106,16 @@ func Install(opts Options) error {
 	// identifier to paste into VT or compare against upstream.
 	scriptHash, _ := util.SHA256File(scriptPath)
 	if scriptHash != "" {
-		fmt.Fprintf(opts.Stdout, "ferret: script sha256 = %s\n", scriptHash)
+		fmt.Fprintf(opts.Stdout, "fure: script sha256 = %s\n", scriptHash)
 	}
 
-	// VirusTotal lookup (opt-in via FERRET_VT_API_KEY). Blocks the install
+	// VirusTotal lookup (opt-in via FURE_VT_API_KEY). Blocks the install
 	// only when verdict is malicious/suspicious AND user declines. When no
 	// key is set, print the GUI URL so the user can check manually.
 	if !opts.NoVT && scriptHash != "" {
-		apiKey := os.Getenv("FERRET_VT_API_KEY")
+		apiKey := os.Getenv("FURE_VT_API_KEY")
 		if apiKey == "" {
-			fmt.Fprintf(opts.Stdout, "ferret: VT not checked (no FERRET_VT_API_KEY). Check manually: https://www.virustotal.com/gui/file/%s\n", scriptHash)
+			fmt.Fprintf(opts.Stdout, "fure: VT not checked (no FURE_VT_API_KEY). Check manually: https://www.virustotal.com/gui/file/%s\n", scriptHash)
 		} else {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			vtRes, _ := vt.Check(ctx, apiKey, scriptHash)
@@ -141,7 +141,7 @@ func Install(opts Options) error {
 			}
 		}
 	} else if !opts.Yes {
-		fmt.Fprintf(opts.Stdout, "ferret: about to run %s under tracking.\n", scriptPath)
+		fmt.Fprintf(opts.Stdout, "fure: about to run %s under tracking.\n", scriptPath)
 		if !confirm(opts.Stdin, opts.Stdout, "Proceed?") {
 			return errors.New("aborted")
 		}
@@ -152,15 +152,15 @@ func Install(opts Options) error {
 		shell = "bash"
 	}
 
-	// Sudo policy: if the script contains sudo/doas/pkexec, a non-root ferret
+	// Sudo policy: if the script contains sudo/doas/pkexec, a non-root fure
 	// can't follow the setuid escalation (kernel refuses PTRACE across setuid
 	// boundaries), so half the install would be untracked. Refuse up front
-	// and tell the user to re-run as root. If ferret itself is root, in-script
+	// and tell the user to re-run as root. If fure itself is root, in-script
 	// sudo is a no-op and the tracer sees everything.
 	if usesSudo, hit := scriptUsesSudo(scriptPath); usesSudo && os.Geteuid() != 0 {
 		return fmt.Errorf("install: this script invokes %s on its own, which would escape the tracer;\n"+
-			"  re-run as:  sudo ferret install %s %s\n"+
-			"  (ferret running as root follows all children and keeps your HOME intact)",
+			"  re-run as:  sudo fure install %s %s\n"+
+			"  (fure running as root follows all children and keeps your HOME intact)",
 			hit, opts.Name, func() string {
 				if opts.URL != "" {
 					return opts.URL
@@ -171,8 +171,8 @@ func Install(opts Options) error {
 
 	// Resolve the "effective" home: SUDO_USER's home when we're root via sudo,
 	// otherwise $HOME. This keeps prescan, the install child's $HOME, and
-	// ferret's own data dir all in sync regardless of whether the user ran
-	// `sudo -E ferret` or plain `sudo ferret`.
+	// fure's own data dir all in sync regardless of whether the user ran
+	// `sudo -E fure` or plain `sudo fure`.
 	installerHome := paths.EffectiveHome()
 	childEnv := os.Environ()
 	if os.Geteuid() == 0 {
@@ -180,8 +180,8 @@ func Install(opts Options) error {
 			childEnv = replaceEnv(childEnv, "HOME", installerHome)
 			childEnv = replaceEnv(childEnv, "USER", sudoUser)
 			childEnv = replaceEnv(childEnv, "LOGNAME", sudoUser)
-			fmt.Fprintf(opts.Stdout, "ferret: root mode — install HOME=%s (user: %s)\n", installerHome, sudoUser)
-			fmt.Fprintf(opts.Stdout, "ferret: manifest will be at %s\n", paths.PackageDir(opts.Name))
+			fmt.Fprintf(opts.Stdout, "fure: root mode — install HOME=%s (user: %s)\n", installerHome, sudoUser)
+			fmt.Fprintf(opts.Stdout, "fure: manifest will be at %s\n", paths.PackageDir(opts.Name))
 		}
 	}
 
@@ -192,7 +192,7 @@ func Install(opts Options) error {
 	// us a race-free pre-image for the paths installers most often rewrite.
 	prescanMap, err := prescan.Run(installerHome, backupDir)
 	if err != nil {
-		fmt.Fprintf(opts.Stderr, "ferret: prescan warning: %v (continuing)\n", err)
+		fmt.Fprintf(opts.Stderr, "fure: prescan warning: %v (continuing)\n", err)
 	}
 	trackerPrescan := make(map[string]*tracker.PrescanEntry, len(prescanMap))
 	for p, e := range prescanMap {
@@ -203,9 +203,9 @@ func Install(opts Options) error {
 	}
 
 	if opts.Timeout > 0 {
-		fmt.Fprintf(opts.Stdout, "ferret: running %s %s (tracking enabled, timeout %s)\n", shell, scriptPath, opts.Timeout)
+		fmt.Fprintf(opts.Stdout, "fure: running %s %s (tracking enabled, timeout %s)\n", shell, scriptPath, opts.Timeout)
 	} else {
-		fmt.Fprintf(opts.Stdout, "ferret: running %s %s (tracking enabled)\n", shell, scriptPath)
+		fmt.Fprintf(opts.Stdout, "fure: running %s %s (tracking enabled)\n", shell, scriptPath)
 	}
 	res, err := tracker.Run(tracker.Options{
 		Command: []string{shell, scriptPath},
@@ -244,8 +244,8 @@ func Install(opts Options) error {
 		return err
 	}
 
-	// If we're root via sudo, hand ownership of everything ferret wrote
-	// back to the invoking user so they can `ferret list` / inspect
+	// If we're root via sudo, hand ownership of everything fure wrote
+	// back to the invoking user so they can `fure list` / inspect
 	// backups without needing sudo.
 	if uid, gid, ok := util.SudoUserIDs(); ok {
 		_ = util.ChownTree(paths.DataDir(), uid, gid)
@@ -255,7 +255,7 @@ func Install(opts Options) error {
 	if m.InstallFailed {
 		status = "installed (with errors — install script exited non-zero)"
 	}
-	fmt.Fprintf(opts.Stdout, "ferret: %s %q — %d tracked files\n", status, opts.Name, len(m.Files))
+	fmt.Fprintf(opts.Stdout, "fure: %s %q — %d tracked files\n", status, opts.Name, len(m.Files))
 	if m.InstallFailed {
 		fmt.Fprintln(opts.Stdout, "the manifest records what was observed so you can still uninstall; re-run with --force after fixing the cause")
 	}
@@ -264,7 +264,7 @@ func Install(opts Options) error {
 
 // fetchTimeout bounds total time for the HTTP fetch. Covers DNS, connect,
 // TLS handshake, and the full body read — a server that opens the
-// connection then stalls can't hang ferret indefinitely.
+// connection then stalls can't hang fure indefinitely.
 const fetchTimeout = 60 * time.Second
 
 func fetch(url, dst string) error {
@@ -329,12 +329,12 @@ func review(scriptPath string, w io.Writer) error {
 // sudoRE matches an invocation of a privilege-escalation tool at a word
 // boundary. It will fire on genuine calls (`sudo foo`) and on false
 // positives (strings, comments) — the latter is fine, the user can edit
-// the script if ferret misreads it.
+// the script if fure misreads it.
 var sudoRE = regexp.MustCompile(`\b(sudo|doas|pkexec)\b`)
 
 // scriptUsesSudo reads scriptPath and returns (true, "sudo"|"doas"|"pkexec")
 // if any of those tokens appear outside a leading-#-comment line. Returns
-// false on any read error — ferret will just proceed without the sudo gate.
+// false on any read error — fure will just proceed without the sudo gate.
 func scriptUsesSudo(scriptPath string) (bool, string) {
 	b, err := os.ReadFile(scriptPath)
 	if err != nil {

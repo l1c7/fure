@@ -13,10 +13,10 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/ferret/ferret/internal/manifest"
-	"github.com/ferret/ferret/internal/paths"
-	"github.com/ferret/ferret/internal/tracker"
-	"github.com/ferret/ferret/internal/util"
+	"github.com/l1c7/fure/internal/manifest"
+	"github.com/l1c7/fure/internal/paths"
+	"github.com/l1c7/fure/internal/tracker"
+	"github.com/l1c7/fure/internal/util"
 )
 
 type Options struct {
@@ -52,13 +52,13 @@ func Uninstall(opts Options) (*Report, error) {
 	rep := &Report{}
 
 	// Privilege gate: if any CREATED file or dir is owned by a user other
-	// than the one running ferret, we won't be able to delete it. Fail
+	// than the one running fure, we won't be able to delete it. Fail
 	// fast with a clear message instead of spraying EPERM errors.
 	if os.Geteuid() != 0 {
 		if owner, path := firstForeignOwnedPath(m); owner != "" {
 			fmt.Fprintf(opts.Stderr,
-				"ferret: this package has files owned by uid %s (e.g. %s);\n"+
-					"  re-run as: sudo ferret uninstall %s\n",
+				"fure: this package has files owned by uid %s (e.g. %s);\n"+
+					"  re-run as: sudo fure uninstall %s\n",
 				owner, path, opts.Name)
 			return nil, fmt.Errorf("privilege mismatch (need to run as root)")
 		}
@@ -94,7 +94,7 @@ func Uninstall(opts Options) (*Report, error) {
 	}
 
 	if len(rep.Drift) > 0 && !opts.Force {
-		fmt.Fprintf(opts.Stderr, "ferret: refusing to uninstall — %d file(s) changed since install:\n", len(rep.Drift))
+		fmt.Fprintf(opts.Stderr, "fure: refusing to uninstall — %d file(s) changed since install:\n", len(rep.Drift))
 		for _, p := range rep.Drift {
 			fmt.Fprintf(opts.Stderr, "  drift: %s\n", p)
 		}
@@ -243,7 +243,7 @@ func Uninstall(opts Options) (*Report, error) {
 		verb = "would uninstall"
 	}
 	fmt.Fprintf(opts.Stdout,
-		"ferret: %s %q — %d files deleted, %d dirs pruned, %d dirs kept (non-empty), %d shared skipped, %d modified skipped, %d restored, %d errors\n",
+		"fure: %s %q — %d files deleted, %d dirs pruned, %d dirs kept (non-empty), %d shared skipped, %d modified skipped, %d restored, %d errors\n",
 		verb, opts.Name,
 		len(rep.DeletedFiles), len(rep.PrunedDirs), len(rep.DirsKept),
 		len(rep.SkippedShared), len(rep.SkippedModified), len(rep.Restored), len(rep.Errors),

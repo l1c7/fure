@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-// EffectiveHome resolves the home directory ferret should treat as "the
+// EffectiveHome resolves the home directory fure should treat as "the
 // user's". When running as root via sudo it returns SUDO_USER's home so
 // state, prescan and install targets all land at a single consistent
 // place regardless of whether the invoker passed `sudo -E` or plain sudo.
@@ -27,7 +27,7 @@ func EffectiveHome() string {
 }
 
 func DataDir() string {
-	if v := os.Getenv("FERRET_HOME"); v != "" {
+	if v := os.Getenv("FURE_HOME"); v != "" {
 		return v
 	}
 	home := EffectiveHome()
@@ -35,7 +35,7 @@ func DataDir() string {
 	if base == "" {
 		base = filepath.Join(home, ".local", "share")
 	}
-	return filepath.Join(base, "ferret")
+	return filepath.Join(base, "fure")
 }
 
 func PackagesDir() string           { return filepath.Join(DataDir(), "packages") }
@@ -60,17 +60,17 @@ var blacklistPrefixes = []string{
 	"/var/lib/sudo/", "/var/db/sudo/",
 }
 
-// IsBlacklisted returns true for paths ferret should observe but never own:
-// system package DBs, pseudo-filesystems, logs, and ferret's own store.
+// IsBlacklisted returns true for paths fure should observe but never own:
+// system package DBs, pseudo-filesystems, logs, and fure's own store.
 //
-// FERRET_ALLOW_PREFIXES (colon-separated) grants exceptions — matched paths
+// FURE_ALLOW_PREFIXES (colon-separated) grants exceptions — matched paths
 // are tracked even if they'd otherwise hit the default blacklist. Useful for
 // tests and for the rare case of tracking an install that writes under /tmp.
 func IsBlacklisted(p string) bool {
 	if !strings.HasPrefix(p, "/") {
 		return true
 	}
-	allow := os.Getenv("FERRET_ALLOW_PREFIXES")
+	allow := os.Getenv("FURE_ALLOW_PREFIXES")
 	if allow != "" {
 		for _, a := range strings.Split(allow, ":") {
 			if a != "" && strings.HasPrefix(p, a) {

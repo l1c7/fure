@@ -25,11 +25,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ferret/ferret/internal/manifest"
-	"github.com/ferret/ferret/internal/parser"
-	"github.com/ferret/ferret/internal/paths"
-	"github.com/ferret/ferret/internal/ptracer"
-	"github.com/ferret/ferret/internal/util"
+	"github.com/l1c7/fure/internal/manifest"
+	"github.com/l1c7/fure/internal/parser"
+	"github.com/l1c7/fure/internal/paths"
+	"github.com/l1c7/fure/internal/ptracer"
+	"github.com/l1c7/fure/internal/util"
 )
 
 // runPtrace dispatches to our own ptrace syscall-entry tracer. Mapped to
@@ -80,7 +80,7 @@ type Options struct {
 	Stderr  io.Writer
 	LogPath string
 	// Env, if non-nil, overrides the child's environment. Used by the
-	// installer to pin HOME to the invoking user's home when ferret is
+	// installer to pin HOME to the invoking user's home when fure is
 	// running via sudo.
 	Env []string
 
@@ -88,7 +88,7 @@ type Options struct {
 	Timeout time.Duration
 
 	// Ctx, if non-nil, is watched for cancellation (e.g. SIGINT on the
-	// outer ferret process). On cancel the install process group is
+	// outer fure process). On cancel the install process group is
 	// SIGKILL'd and Run returns.
 	Ctx context.Context
 
@@ -126,8 +126,8 @@ func Run(opts Options, backupDir string) (*Result, error) {
 		return nil, errors.New("tracker: empty command")
 	}
 	// Default: our own ptrace syscall-entry tracer (fixes the strace race).
-	// Opt out with FERRET_USE_STRACE=1 to fall back to the strace path.
-	if os.Getenv("FERRET_USE_STRACE") != "1" {
+	// Opt out with FURE_USE_STRACE=1 to fall back to the strace path.
+	if os.Getenv("FURE_USE_STRACE") != "1" {
 		return runPtrace(opts, backupDir)
 	}
 	if _, err := exec.LookPath("strace"); err != nil {
@@ -290,7 +290,7 @@ func Run(opts Options, backupDir string) (*Result, error) {
 		waitErr = errors.New("install interrupted")
 	}
 	if waitErr != nil {
-		fmt.Fprintf(opts.Stderr, "ferret: install command exited with error: %v\n", waitErr)
+		fmt.Fprintf(opts.Stderr, "fure: install command exited with error: %v\n", waitErr)
 	}
 
 	result := &Result{BackupDir: backupDir, ExitErr: waitErr}
@@ -426,9 +426,9 @@ func classify(t *touched, postExists bool) (manifest.FileOp, bool) {
 const sha256Empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 // maxBackupBytes returns the pre-image copy limit in bytes. Defaults to
-// 100 MiB; override via FERRET_MAX_BACKUP_MB. 0 means "no limit".
+// 100 MiB; override via FURE_MAX_BACKUP_MB. 0 means "no limit".
 func maxBackupBytes() int64 {
-	if v := os.Getenv("FERRET_MAX_BACKUP_MB"); v != "" {
+	if v := os.Getenv("FURE_MAX_BACKUP_MB"); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
 		if err == nil {
 			return n * 1024 * 1024

@@ -11,7 +11,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ferret/ferret/internal/paths"
+	"github.com/l1c7/fure/internal/paths"
 )
 
 type FileOp string
@@ -145,7 +145,7 @@ func (i *Index) Remove(name string) { delete(i.Packages, name) }
 // WithIndexLock holds an exclusive flock on index.json for the duration
 // of fn, which receives a freshly loaded Index. If fn returns nil the
 // index is saved; otherwise the on-disk file is left unchanged. The
-// lock serializes concurrent `ferret install`/`uninstall` invocations
+// lock serializes concurrent `fure install`/`uninstall` invocations
 // that would otherwise race on read-modify-write.
 func WithIndexLock(fn func(*Index) error) error {
 	if err := os.MkdirAll(paths.DataDir(), 0o755); err != nil {

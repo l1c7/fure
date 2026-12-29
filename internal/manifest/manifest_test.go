@@ -10,7 +10,7 @@ import (
 func withTempHome(t *testing.T) {
 	t.Helper()
 	dir := t.TempDir()
-	t.Setenv("FERRET_HOME", dir)
+	t.Setenv("FURE_HOME", dir)
 	t.Setenv("XDG_DATA_HOME", filepath.Join(dir, "xdg"))
 }
 
