@@ -25,8 +25,33 @@ import (
 	"github.com/ferret/ferret/internal/manifest"
 	"github.com/ferret/ferret/internal/parser"
 	"github.com/ferret/ferret/internal/paths"
+	"github.com/ferret/ferret/internal/ptracer"
 	"github.com/ferret/ferret/internal/util"
 )
+
+// runPtrace dispatches to our own ptrace syscall-entry tracer. Mapped to
+// package ptracer's shapes (which are identical by field but not by type).
+func runPtrace(opts Options, backupDir string) (*Result, error) {
+	ppre := make(map[string]*ptracer.PrescanEntry, len(opts.Prescan))
+	for k, v := range opts.Prescan {
+		ppre[k] = &ptracer.PrescanEntry{
+			Exists: v.Exists, SHA256: v.SHA256, Mode: v.Mode,
+			IsDir: v.IsDir, IsLink: v.IsLink, Backup: v.Backup,
+		}
+	}
+	res, err := ptracer.Run(ptracer.Options{
+		Command: opts.Command,
+		WorkDir: opts.WorkDir,
+		Stdout:  opts.Stdout,
+		Stderr:  opts.Stderr,
+		LogPath: opts.LogPath,
+		Prescan: ppre,
+	}, backupDir)
+	if err != nil {
+		return nil, err
+	}
+	return &Result{Files: res.Files, BackupDir: res.BackupDir, ExitErr: res.ExitErr}, nil
+}
 
 type touched struct {
 	preExists bool
@@ -79,11 +104,16 @@ type Result struct {
 }
 
 func Run(opts Options, backupDir string) (*Result, error) {
-	if _, err := exec.LookPath("strace"); err != nil {
-		return nil, errors.New("strace not found in PATH; install it (e.g. `apt install strace`)")
-	}
 	if len(opts.Command) == 0 {
 		return nil, errors.New("tracker: empty command")
+	}
+	// Default: our own ptrace syscall-entry tracer (fixes the strace race).
+	// Opt out with FERRET_USE_STRACE=1 to fall back to the strace path.
+	if os.Getenv("FERRET_USE_STRACE") != "1" {
+		return runPtrace(opts, backupDir)
+	}
+	if _, err := exec.LookPath("strace"); err != nil {
+		return nil, errors.New("strace not found in PATH; install it (e.g. `apt install strace`)")
 	}
 	if err := os.MkdirAll(backupDir, 0o755); err != nil {
 		return nil, err

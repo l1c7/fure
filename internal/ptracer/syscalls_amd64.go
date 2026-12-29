@@ -1,0 +1,62 @@
+// x86_64 Linux syscall numbers we care about.
+// From include/uapi/asm/unistd_64.h (kernel) and arch/x86/entry/syscalls/syscall_64.tbl.
+
+//go:build linux && amd64
+
+package ptracer
+
+const (
+	sysOpen       = 2
+	sysStat       = 4
+	sysRename     = 82
+	sysMkdir      = 83
+	sysRmdir      = 84
+	sysCreat      = 85
+	sysLink       = 86
+	sysUnlink     = 87
+	sysSymlink    = 88
+	sysChmod      = 90
+	sysChown      = 92
+	sysTruncate   = 76
+	sysFtruncate  = 77
+	sysChdir      = 80
+	sysFchdir     = 81
+	sysOpenat     = 257
+	sysMkdirat    = 258
+	sysUnlinkat   = 263
+	sysRenameat   = 264
+	sysLinkat     = 265
+	sysSymlinkat  = 266
+	sysFchmodat   = 268
+	sysRenameat2  = 316
+	sysExecve     = 59
+	sysExecveat   = 322
+	sysClone      = 56
+	sysClone3     = 435
+	sysFork       = 57
+	sysVfork      = 58
+	sysExit       = 60
+	sysExitGroup  = 231
+	atFDCWD       = -100
+)
+
+// argAt returns the n-th syscall arg from a PtraceRegs snapshot captured at
+// syscall-entry. x86_64 System V ABI (syscall version):
+//   rdi, rsi, rdx, r10, r8, r9
+func argAt(r *regs, n int) uint64 {
+	switch n {
+	case 0:
+		return r.Rdi
+	case 1:
+		return r.Rsi
+	case 2:
+		return r.Rdx
+	case 3:
+		return r.R10
+	case 4:
+		return r.R8
+	case 5:
+		return r.R9
+	}
+	return 0
+}
