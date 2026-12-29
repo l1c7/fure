@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"os/user"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -159,20 +158,19 @@ func Install(opts Options) error {
 			}())
 	}
 
-	// If we're root via sudo, resolve the invoking user's HOME so the install
-	// writes to the right place (not /root). ferret's own data dir (FERRET_HOME)
-	// is untouched — manifest lives wherever FERRET_HOME points.
-	installerHome := os.Getenv("HOME")
+	// Resolve the "effective" home: SUDO_USER's home when we're root via sudo,
+	// otherwise $HOME. This keeps prescan, the install child's $HOME, and
+	// ferret's own data dir all in sync regardless of whether the user ran
+	// `sudo -E ferret` or plain `sudo ferret`.
+	installerHome := paths.EffectiveHome()
 	childEnv := os.Environ()
 	if os.Geteuid() == 0 {
 		if sudoUser := os.Getenv("SUDO_USER"); sudoUser != "" && sudoUser != "root" {
-			if u, err := user.Lookup(sudoUser); err == nil {
-				installerHome = u.HomeDir
-				childEnv = replaceEnv(childEnv, "HOME", installerHome)
-				childEnv = replaceEnv(childEnv, "USER", sudoUser)
-				childEnv = replaceEnv(childEnv, "LOGNAME", sudoUser)
-				fmt.Fprintf(opts.Stdout, "ferret: root mode — install HOME=%s (user: %s)\n", installerHome, sudoUser)
-			}
+			childEnv = replaceEnv(childEnv, "HOME", installerHome)
+			childEnv = replaceEnv(childEnv, "USER", sudoUser)
+			childEnv = replaceEnv(childEnv, "LOGNAME", sudoUser)
+			fmt.Fprintf(opts.Stdout, "ferret: root mode — install HOME=%s (user: %s)\n", installerHome, sudoUser)
+			fmt.Fprintf(opts.Stdout, "ferret: manifest will be at %s\n", paths.PackageDir(opts.Name))
 		}
 	}
 
