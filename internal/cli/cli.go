@@ -3,6 +3,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/l1c7/fure/internal/installer"
+	"github.com/l1c7/fure/internal/lockfile"
 	"github.com/l1c7/fure/internal/manifest"
 	"github.com/l1c7/fure/internal/paths"
 	"github.com/l1c7/fure/internal/uninstaller"
@@ -51,6 +53,12 @@ Usage:
       --yes                          delete without confirming
   fure gc                          remove orphaned package dirs with no index entry
       --yes                          delete without confirming
+  fure lock [<name> ...] [--all]   write a pinned fure.lock entry for each name
+      --out FILE                     lockfile path (default fure.lock)
+
+Scripting:
+  --json                           every read-only command plus install/uninstall
+                                     accepts --json for stable machine-readable output
 
 Common flags for install:
   --from FILE     use a local script instead of a URL
@@ -61,6 +69,12 @@ Common flags for install:
   --vt-upload     if VT hasn't seen the script, upload for fresh analysis
                     (adds 30–120s; sends your script to VT — public install
                     scripts only. Can also be set via FURE_VT_UPLOAD=1.)
+  --expected-sha256 HASH  refuse install unless the fetched script matches
+  --sig URL       detached GPG signature URL; verified before anything runs
+  --sig-file PATH same, from a local file
+  --keyring PATH  GPG keyring to verify --sig against (default: user's ring)
+  --lock FILE     fure.lock pinning script hashes; refuses install on mismatch
+  --json          one-line JSON summary on completion
   --shell SHELL   interpreter (default: bash)
   --timeout DUR   kill the install if it exceeds DUR (e.g. 10m); 0 = unlimited
 
@@ -123,6 +137,8 @@ func Run(args []string) error {
 		return cmdDrift(args[1:])
 	case "dryrun":
 		return cmdDryRun(args[1:])
+	case "lock":
+		return cmdLock(args[1:])
 	default:
 		return fmt.Errorf("unknown command %q (try `fure help`)", args[0])
 	}
@@ -132,6 +148,11 @@ func cmdInstall(args []string) error {
 	positionals, flags := splitPositionalFlags(args, map[string]bool{
 		"--from": true, "-from": true, "--shell": true, "-shell": true,
 		"--timeout": true, "-timeout": true,
+		"--expected-sha256": true, "-expected-sha256": true,
+		"--sig": true, "-sig": true,
+		"--sig-file": true, "-sig-file": true,
+		"--keyring": true, "-keyring": true,
+		"--lock": true, "-lock": true,
 	})
 	fs := flag.NewFlagSet("install", flag.ContinueOnError)
 	from := fs.String("from", "", "local script path")
@@ -143,6 +164,12 @@ func cmdInstall(args []string) error {
 		"if VT hasn't seen the script, upload it for fresh analysis (slow, privacy-sensitive)")
 	shell := fs.String("shell", "bash", "interpreter")
 	timeout := fs.Duration("timeout", 0, "kill the install if it exceeds this (e.g. 10m, 2h); 0 = unlimited")
+	expectedSHA := fs.String("expected-sha256", "", "refuse install unless the fetched script hashes to this sha256")
+	sig := fs.String("sig", "", "URL of a detached GPG signature; verified before running")
+	sigFile := fs.String("sig-file", "", "local path to a detached GPG signature; verified before running")
+	keyring := fs.String("keyring", "", "GPG keyring to verify --sig against (defaults to the user's ring)")
+	lock := fs.String("lock", "", "fure.lock file pinning script hashes; refuses install on mismatch")
+	emitJSON := fs.Bool("json", false, "print a one-line JSON summary of the install instead of chatty output")
 	if err := fs.Parse(flags); err != nil {
 		return err
 	}
@@ -158,28 +185,41 @@ func cmdInstall(args []string) error {
 		url = positionals[1]
 	}
 	return installer.Install(installer.Options{
-		Name:     name,
-		URL:      url,
-		File:     *from,
-		Review:   *review,
-		Yes:      *yes,
-		Force:    *force,
-		NoVT:     *noVT,
-		VTUpload: *vtUpload,
-		Shell:    *shell,
-		Timeout:  *timeout,
-		Stdout:   os.Stdout,
-		Stderr:   os.Stderr,
-		Stdin:    os.Stdin,
+		Name:           name,
+		URL:            url,
+		File:           *from,
+		Review:         *review,
+		Yes:            *yes,
+		Force:          *force,
+		NoVT:           *noVT,
+		VTUpload:       *vtUpload,
+		Shell:          *shell,
+		Timeout:        *timeout,
+		ExpectedSHA256: *expectedSHA,
+		SigURL:         *sig,
+		SigFile:        *sigFile,
+		Keyring:        *keyring,
+		LockPath:       *lock,
+		JSON:           *emitJSON,
+		Stdout:         os.Stdout,
+		Stderr:         os.Stderr,
+		Stdin:          os.Stdin,
 	})
 }
 
-func cmdList(_ []string) error {
+func cmdList(args []string) error {
+	asJSON, _ := extractJSONFlag(args)
 	idx, err := manifest.LoadIndex()
 	if err != nil {
 		return err
 	}
 	entries := idx.ListSorted()
+	if asJSON {
+		if entries == nil {
+			entries = []manifest.IndexEntry{}
+		}
+		return writeJSON(entries)
+	}
 	if len(entries) == 0 {
 		fmt.Println("(no packages installed)")
 		return nil
@@ -201,12 +241,16 @@ func cmdList(_ []string) error {
 }
 
 func cmdFiles(args []string) error {
-	if len(args) == 0 {
+	asJSON, rest := extractJSONFlag(args)
+	if len(rest) == 0 {
 		return errors.New("files: missing <name>")
 	}
-	m, err := manifest.Load(args[0])
+	m, err := manifest.Load(rest[0])
 	if err != nil {
 		return err
+	}
+	if asJSON {
+		return writeJSON(m.Files)
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(w, "OP\tMODE\tPATH")
@@ -221,14 +265,15 @@ func cmdFiles(args []string) error {
 }
 
 func cmdVerify(args []string) error {
-	if len(args) == 0 {
+	asJSON, rest := extractJSONFlag(args)
+	if len(rest) == 0 {
 		return errors.New("verify: missing <name>")
 	}
-	m, err := manifest.Load(args[0])
+	m, err := manifest.Load(rest[0])
 	if err != nil {
 		return err
 	}
-	bad := 0
+	var missing, drift []string
 	for _, f := range m.Files {
 		if f.IsDir {
 			continue
@@ -243,20 +288,33 @@ func cmdVerify(args []string) error {
 			continue
 		}
 		if !util.Exists(f.Path) {
-			fmt.Printf("missing: %s\n", f.Path)
-			bad++
+			missing = append(missing, f.Path)
 			continue
 		}
 		cur, _ := util.SHA256File(f.Path)
 		if want != "" && cur != want {
-			fmt.Printf("drift:   %s\n", f.Path)
-			bad++
+			drift = append(drift, f.Path)
 		}
 	}
-	if bad == 0 {
+	if asJSON {
+		return writeJSON(map[string]any{
+			"name":    rest[0],
+			"total":   len(m.Files),
+			"missing": nilSafe(missing),
+			"drift":   nilSafe(drift),
+			"ok":      len(missing) == 0 && len(drift) == 0,
+		})
+	}
+	for _, p := range missing {
+		fmt.Printf("missing: %s\n", p)
+	}
+	for _, p := range drift {
+		fmt.Printf("drift:   %s\n", p)
+	}
+	if len(missing)+len(drift) == 0 {
 		fmt.Printf("ok: %d files match\n", len(m.Files))
 	} else {
-		fmt.Printf("%d file(s) drifted or missing\n", bad)
+		fmt.Printf("%d file(s) drifted or missing\n", len(missing)+len(drift))
 	}
 	return nil
 }
@@ -267,10 +325,11 @@ func cmdDiff(args []string) error { return cmdVerify(args) }
 // owned by more than one package when installs share a file (completion
 // script, binary shim, etc.); the output lists each owner on its own line.
 func cmdWhich(args []string) error {
-	if len(args) == 0 {
+	asJSON, rest := extractJSONFlag(args)
+	if len(rest) == 0 {
 		return errors.New("which: missing <path>")
 	}
-	needle := args[0]
+	needle := rest[0]
 	if !filepath.IsAbs(needle) {
 		if abs, err := filepath.Abs(needle); err == nil {
 			needle = abs
@@ -319,6 +378,17 @@ func cmdWhich(args []string) error {
 			}
 		}
 	}
+	if asJSON {
+		if hits == nil {
+			hits = []struct {
+				Pkg  string
+				Op   manifest.FileOp
+				Mode string
+				Path string
+			}{}
+		}
+		return writeJSON(hits)
+	}
 	if len(hits) == 0 {
 		fmt.Printf("no package owns %s\n", needle)
 		return nil
@@ -338,12 +408,16 @@ func cmdWhich(args []string) error {
 // cmdShow prints a detailed summary for one package: source, timestamps,
 // script sha256, file breakdown by op, total bytes, backup dir size.
 func cmdShow(args []string) error {
-	if len(args) == 0 {
+	asJSON, rest := extractJSONFlag(args)
+	if len(rest) == 0 {
 		return errors.New("show: missing <name>")
 	}
-	m, err := manifest.Load(args[0])
+	m, err := manifest.Load(rest[0])
 	if err != nil {
 		return err
+	}
+	if asJSON {
+		return writeJSON(m)
 	}
 	var created, modified, deleted, backups int
 	var totalBytes int64
@@ -410,13 +484,29 @@ func humanBytes(n int64) string {
 // cmdHistory prints the state-change journal, newest first. With a name
 // argument it filters to entries about that package.
 func cmdHistory(args []string) error {
+	asJSON, rest := extractJSONFlag(args)
 	var filter string
-	if len(args) > 0 {
-		filter = args[0]
+	if len(rest) > 0 {
+		filter = rest[0]
 	}
 	j, err := manifest.LoadJournal()
 	if err != nil {
 		return err
+	}
+	if asJSON {
+		if filter == "" {
+			if j == nil {
+				j = []manifest.JournalEntry{}
+			}
+			return writeJSON(j)
+		}
+		filtered := []manifest.JournalEntry{}
+		for _, e := range j {
+			if e.Package == filter {
+				filtered = append(filtered, e)
+			}
+		}
+		return writeJSON(filtered)
 	}
 	if len(j) == 0 {
 		fmt.Println("no history yet")
@@ -707,6 +797,7 @@ func cmdUninstall(args []string) error {
 	force := fs.Bool("force", false, "proceed even if drift is detected")
 	dryRun := fs.Bool("dry-run", false, "report what would change without touching the filesystem")
 	noSvc := fs.Bool("no-service-cleanup", false, "don't stop/disable systemd units or reload udev/cron before deleting their files")
+	emitJSON := fs.Bool("json", false, "one-line JSON summary in place of chatty output")
 	if err := fs.Parse(flags); err != nil {
 		return err
 	}
@@ -719,6 +810,7 @@ func cmdUninstall(args []string) error {
 		Force:            *force,
 		DryRun:           *dryRun,
 		NoServiceCleanup: *noSvc,
+		JSON:             *emitJSON,
 		Stdout:           os.Stdout,
 		Stderr:           os.Stderr,
 	})
@@ -737,6 +829,7 @@ func cmdDrift(args []string) error {
 	rootsFlag := fs.String("roots", "",
 		"colon-separated extra dirs to scan for new files (otherwise: dirs created by the install)")
 	all := fs.Bool("all", false, "scan every install's dirs, not just one package")
+	emitJSON := fs.Bool("json", false, "output a JSON array of per-package drift reports")
 	if err := fs.Parse(flags); err != nil {
 		return err
 	}
@@ -756,6 +849,36 @@ func cmdDrift(args []string) error {
 	} else {
 		names = positionals
 	}
+	if *emitJSON {
+		type report struct {
+			Name     string   `json:"name"`
+			Tracked  int      `json:"tracked"`
+			Dirs     int      `json:"dirs"`
+			Missing  []string `json:"missing"`
+			Changed  []string `json:"changed"`
+			UserMod  []string `json:"user_modified"`
+			New      []string `json:"new"`
+			Err      string   `json:"error,omitempty"`
+		}
+		var out []report
+		for _, name := range names {
+			r := computeDrift(name, *rootsFlag)
+			rep := report{
+				Name:    name,
+				Tracked: r.tracked,
+				Dirs:    r.dirs,
+				Missing: nilSafe(r.missing),
+				Changed: nilSafe(r.changed),
+				UserMod: nilSafe(r.userMod),
+				New:     nilSafe(r.newFiles),
+			}
+			if r.err != nil {
+				rep.Err = r.err.Error()
+			}
+			out = append(out, rep)
+		}
+		return writeJSON(out)
+	}
 	for _, name := range names {
 		if err := reportDrift(name, *rootsFlag); err != nil {
 			fmt.Fprintf(os.Stderr, "fure: drift %s: %v\n", name, err)
@@ -764,10 +887,25 @@ func cmdDrift(args []string) error {
 	return nil
 }
 
-func reportDrift(name, extraRoots string) error {
+func nilSafe(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}
+
+// driftResult holds the raw numbers from a single drift computation so
+// both the text and JSON renderers can share one pass.
+type driftResult struct {
+	tracked, dirs                     int
+	missing, changed, userMod, newFiles []string
+	err                               error
+}
+
+func computeDrift(name, extraRoots string) driftResult {
 	m, err := manifest.Load(name)
 	if err != nil {
-		return err
+		return driftResult{err: err}
 	}
 	tracked := map[string]manifest.File{}
 	dirs := map[string]bool{}
@@ -777,9 +915,9 @@ func reportDrift(name, extraRoots string) error {
 			dirs[f.Path] = true
 		}
 	}
-
-	var missing, changed, userMod []string
-
+	var r driftResult
+	r.tracked = len(tracked) - len(dirs)
+	r.dirs = len(dirs)
 	for _, f := range m.Files {
 		if f.IsDir {
 			continue
@@ -787,7 +925,7 @@ func reportDrift(name, extraRoots string) error {
 		st, err := os.Lstat(f.Path)
 		if err != nil {
 			if os.IsNotExist(err) && f.Op == manifest.Created {
-				missing = append(missing, f.Path)
+				r.missing = append(r.missing, f.Path)
 			}
 			continue
 		}
@@ -809,43 +947,48 @@ func reportDrift(name, extraRoots string) error {
 			continue
 		}
 		if f.Op == manifest.Modified {
-			userMod = append(userMod, f.Path)
+			r.userMod = append(r.userMod, f.Path)
 		} else {
-			changed = append(changed, f.Path)
+			r.changed = append(r.changed, f.Path)
 		}
 	}
-
-	// Find new files: walk every created dir plus any user-supplied roots.
 	roots := map[string]bool{}
 	for d := range dirs {
 		roots[d] = true
 	}
 	if extraRoots != "" {
-		for _, r := range strings.Split(extraRoots, ":") {
-			if r != "" {
-				roots[r] = true
+		for _, p := range strings.Split(extraRoots, ":") {
+			if p != "" {
+				roots[p] = true
 			}
 		}
 	}
-	var newFiles []string
 	for root := range roots {
 		filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 			if err != nil || d.IsDir() {
 				return nil
 			}
 			if _, ok := tracked[p]; !ok {
-				newFiles = append(newFiles, p)
+				r.newFiles = append(r.newFiles, p)
 			}
 			return nil
 		})
 	}
+	sort.Strings(r.missing)
+	sort.Strings(r.changed)
+	sort.Strings(r.userMod)
+	sort.Strings(r.newFiles)
+	return r
+}
 
-	sort.Strings(missing)
-	sort.Strings(changed)
-	sort.Strings(userMod)
-	sort.Strings(newFiles)
+func reportDrift(name, extraRoots string) error {
+	r := computeDrift(name, extraRoots)
+	if r.err != nil {
+		return r.err
+	}
+	missing, changed, userMod, newFiles := r.missing, r.changed, r.userMod, r.newFiles
 
-	fmt.Printf("drift %q — tracked %d files, %d dirs\n", name, len(tracked)-len(dirs), len(dirs))
+	fmt.Printf("drift %q — tracked %d files, %d dirs\n", name, r.tracked, r.dirs)
 	if len(missing)+len(changed)+len(userMod)+len(newFiles) == 0 {
 		fmt.Println("  no drift")
 		return nil
@@ -881,6 +1024,116 @@ func reportDrift(name, extraRoots string) error {
 // cmdDryRun is implemented in dryrun.go (feature #44). Placeholder: the
 // compile guard; the real implementation is defined there.
 func cmdDryRun(args []string) error { return cmdDryRunImpl(args) }
+
+// cmdLock writes a fure.lock entry for one or more installed packages.
+// The lockfile pins the script's sha256 so a later `fure install --lock`
+// refuses to proceed if the URL now serves different bytes.
+//
+//	fure lock <name> [<name> ...]          # append to ./fure.lock
+//	fure lock --out other.lock <name>      # append to a chosen path
+//	fure lock --all                        # pin every installed package
+func cmdLock(args []string) error {
+	positionals, flags := splitPositionalFlags(args, map[string]bool{
+		"--out": true, "-out": true,
+	})
+	fs := flag.NewFlagSet("lock", flag.ContinueOnError)
+	out := fs.String("out", "fure.lock", "lockfile to update (created if missing)")
+	all := fs.Bool("all", false, "lock every installed package")
+	emitJSON := fs.Bool("json", false, "print the new lockfile entries as JSON")
+	if err := fs.Parse(flags); err != nil {
+		return err
+	}
+	if !*all && len(positionals) == 0 {
+		return errors.New("lock: missing <name> (or pass --all)")
+	}
+	var names []string
+	if *all {
+		idx, err := manifest.LoadIndex()
+		if err != nil {
+			return err
+		}
+		for n := range idx.Packages {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+	} else {
+		names = positionals
+	}
+
+	lock, err := lockfile.Load(*out)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if lock == nil {
+		lock = lockfile.New()
+	}
+
+	var added []lockfile.Entry
+	for _, name := range names {
+		m, err := manifest.Load(name)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "lock: %s: %v\n", name, err)
+			continue
+		}
+		if m.ScriptSHA256 == "" {
+			fmt.Fprintf(os.Stderr, "lock: %s: manifest has no script_sha256 (old install?)\n", name)
+			continue
+		}
+		src := m.Source
+		if src == "" {
+			src = "file:" + name
+		}
+		e := lockfile.Entry{
+			Name:         name,
+			Source:       src,
+			ScriptSHA256: m.ScriptSHA256,
+		}
+		lock.Set(e)
+		added = append(added, e)
+	}
+	if err := lock.Save(*out); err != nil {
+		return err
+	}
+	if *emitJSON {
+		b, _ := json.Marshal(added)
+		fmt.Println(string(b))
+	} else {
+		fmt.Printf("lock: %s updated with %d entry/entries\n", *out, len(added))
+		for _, e := range added {
+			fmt.Printf("  %s = %s  (from %s)\n", e.Name, e.ScriptSHA256, e.Source)
+		}
+	}
+	return nil
+}
+
+// extractJSONFlag strips --json / -json from args and returns (jsonOn, rest).
+// Makes retrofitting every read-only command trivial — each command just
+// checks the bool and dispatches to a JSON writer at the end. Any "value"
+// flags of your own still get splitPositionalFlags treatment; this one is
+// a boolean-only shortcut.
+func extractJSONFlag(args []string) (bool, []string) {
+	out := make([]string, 0, len(args))
+	on := false
+	for _, a := range args {
+		if a == "--json" || a == "-json" {
+			on = true
+			continue
+		}
+		out = append(out, a)
+	}
+	return on, out
+}
+
+// writeJSON marshals v and writes it as one newline-terminated line on
+// stdout. Scripts can pipe fure's output through `jq`.
+func writeJSON(v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(b))
+	return nil
+}
 
 // splitPositionalFlags separates positional args from flags, understanding
 // which flags take a value (passed in valueFlags). Supports --flag=value too.

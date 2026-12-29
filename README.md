@@ -76,6 +76,33 @@ The install flow prints the script's SHA-256 and prompts before running.
 Use `--yes` to skip the prompt, `--review` to page through the script
 first.
 
+## Trust, reproducibility, and scripting
+
+- **TOCTOU pin.** `fure install <name> <url> --expected-sha256 <hash>` refuses
+  the install when the fetched body doesn't match the hash. Use this if you
+  reviewed the URL's content elsewhere — say in a browser or on a mirror —
+  and want fure to prove the bytes haven't changed between then and now.
+- **Detached GPG signatures.** `--sig <url>` or `--sig-file <path>` points
+  at a detached signature. fure fetches the signature (atomic, same safeties
+  as the script itself), then runs `gpg --verify` before anything executes.
+  `--keyring <file>` scopes verification to a project-local keyring so an
+  unrelated trusted key on your ring can't accidentally validate.
+- **Atomic fetch.** fure writes to `install.sh.partial` and only renames on
+  full success. A dropped connection leaves the `.partial` behind for
+  inspection but never leaves a live `install.sh` that bash could execute
+  mid-line. Content-Length is enforced when the server declares it.
+- **Lockfiles.** `fure lock <name>` writes a `fure.lock` pinning the current
+  install's script hash. `fure install --lock fure.lock` refuses to proceed
+  if the fetched content hashes to anything else. Commit the lockfile for
+  reproducible `fure install` across machines and weeks.
+- **JSON output.** Every read-only command plus `install` and `uninstall`
+  takes `--json` for stable machine-readable output. Pipe into `jq`:
+  ```bash
+  fure list --json | jq '.[] | select(.install_failed)'
+  fure verify bun --json | jq '.ok'
+  fure drift --all --json | jq '.[].new[]'
+  ```
+
 ## What fure handles beyond raw file deletion
 
 - **Nested package managers.** Files that `apt`/`dnf`/`pacman` already

@@ -5,6 +5,7 @@ import (
 	"os"
 
 	"github.com/l1c7/fure/internal/cli"
+	"github.com/l1c7/fure/internal/installer"
 )
 
 // version is set via -ldflags "-X main.version=<tag>" at build time;
@@ -20,6 +21,7 @@ func main() {
 		}
 	}
 	cli.SetVersion(version)
+	installer.SetUserAgent(version)
 	if err := cli.Run(args); err != nil {
 		fmt.Fprintln(os.Stderr, "fure:", err)
 		os.Exit(1)

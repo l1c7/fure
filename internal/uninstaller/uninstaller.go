@@ -3,6 +3,7 @@
 package uninstaller
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,13 +23,14 @@ import (
 )
 
 type Options struct {
-	Name              string
-	RestoreModified   bool
-	Force             bool // ignore drift, proceed anyway
-	DryRun            bool
-	NoServiceCleanup  bool // skip the systemctl stop/disable + udev/cron reloads
-	Stdout            io.Writer
-	Stderr            io.Writer
+	Name             string
+	RestoreModified  bool
+	Force            bool // ignore drift, proceed anyway
+	DryRun           bool
+	NoServiceCleanup bool // skip the systemctl stop/disable + udev/cron reloads
+	JSON             bool // emit one-line JSON summary in place of chatty output
+	Stdout           io.Writer
+	Stderr           io.Writer
 }
 
 type Report struct {
@@ -323,6 +325,23 @@ func Uninstall(opts Options) (*Report, error) {
 	verb := "uninstalled"
 	if opts.DryRun {
 		verb = "would uninstall"
+	}
+	if opts.JSON {
+		b, _ := json.Marshal(map[string]any{
+			"event":            "uninstall",
+			"name":             opts.Name,
+			"dry_run":          opts.DryRun,
+			"deleted_files":    len(rep.DeletedFiles),
+			"pruned_dirs":      len(rep.PrunedDirs),
+			"dirs_kept":        len(rep.DirsKept),
+			"skipped_shared":   len(rep.SkippedShared),
+			"skipped_pm":       rep.SkippedPM,
+			"skipped_modified": len(rep.SkippedModified),
+			"restored":         len(rep.Restored),
+			"errors":           rep.Errors,
+		})
+		fmt.Fprintln(opts.Stdout, string(b))
+		return rep, nil
 	}
 	fmt.Fprintf(opts.Stdout,
 		"fure: %s %q — %d files deleted, %d dirs pruned, %d dirs kept (non-empty), %d shared skipped, %d modified skipped, %d restored, %d errors\n",

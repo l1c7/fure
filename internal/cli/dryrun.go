@@ -241,10 +241,17 @@ exit $RC
 	return nil
 }
 
-// fetchURL grabs a URL to path with a modest timeout.
+// fetchURL downloads to path with Content-Length verification and an
+// atomic rename from <path>.partial so a truncated transfer can't leave
+// a runnable half-script in place. Mirrors installer.fetch.
 func fetchURL(url, path string) error {
 	client := &http.Client{Timeout: 60 * time.Second}
-	resp, err := client.Get(url)
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", "fure-dryrun/dev")
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -252,11 +259,28 @@ func fetchURL(url, path string) error {
 	if resp.StatusCode/100 != 2 {
 		return fmt.Errorf("HTTP %s", resp.Status)
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	tmp := path + ".partial"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	_, err = io.Copy(f, resp.Body)
-	return err
+	n, err := io.Copy(f, resp.Body)
+	closeErr := f.Close()
+	if err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if closeErr != nil {
+		os.Remove(tmp)
+		return closeErr
+	}
+	if resp.ContentLength >= 0 && n != resp.ContentLength {
+		os.Remove(tmp)
+		return fmt.Errorf("short read: got %d bytes, server declared %d", n, resp.ContentLength)
+	}
+	if n == 0 {
+		os.Remove(tmp)
+		return fmt.Errorf("empty body from %s", url)
+	}
+	return os.Rename(tmp, path)
 }

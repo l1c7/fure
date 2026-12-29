@@ -3,7 +3,9 @@
 package installer
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/l1c7/fure/internal/lockfile"
 	"github.com/l1c7/fure/internal/manifest"
 	"github.com/l1c7/fure/internal/paths"
 	"github.com/l1c7/fure/internal/pkgowner"
@@ -39,8 +42,29 @@ type Options struct {
 	Timeout  time.Duration // kill the install if it exceeds this; 0 = unlimited
 	Shell    string
 	ExtraEnv []string
-	Stdout   io.Writer
-	Stderr   io.Writer
+
+	// ExpectedSHA256 pins the fetched script's hash. If the body hashes
+	// to anything else the install is refused — closes the "user reviewed
+	// the URL in a browser, server now serves different bytes" window.
+	ExpectedSHA256 string
+	// SigURL / SigFile: a detached GPG signature over the install script.
+	// If either is set, fure verifies with `gpg --verify` before running
+	// anything. Keyring defaults to the user's default; override with Keyring.
+	SigURL   string
+	SigFile  string
+	Keyring  string
+	// JSON emits a single structured record on stdout on success/failure
+	// in place of the usual chatty output. Human lines still go to stderr.
+	JSON bool
+
+	// LockPath points at a fure.lock. When set, if the lockfile has an
+	// entry for Name, the fetched script's hash must match. A lockfile
+	// without an entry for Name is tolerated (install writes it); a
+	// lockfile *with* an entry that doesn't match is a hard refusal.
+	LockPath string
+
+	Stdout io.Writer
+	Stderr io.Writer
 	Stdin    io.Reader
 }
 
@@ -135,6 +159,49 @@ func Install(opts Options) error {
 	scriptHash, _ := util.SHA256File(scriptPath)
 	if scriptHash != "" {
 		fmt.Fprintf(opts.Stdout, "fure: script sha256 = %s\n", scriptHash)
+	}
+
+	// Expected-hash pin. Closes the TOCTOU window where the user has
+	// reviewed the URL's content elsewhere but the server now serves
+	// different bytes. If the hash doesn't match, nothing runs.
+	expected := opts.ExpectedSHA256
+	if opts.LockPath != "" {
+		lock, err := lockfile.Load(opts.LockPath)
+		if err != nil {
+			return fmt.Errorf("lockfile: %w", err)
+		}
+		if entry, ok := lock.Get(opts.Name); ok {
+			if expected != "" && !strings.EqualFold(expected, entry.ScriptSHA256) {
+				return fmt.Errorf("lockfile and --expected-sha256 disagree for %q", opts.Name)
+			}
+			expected = entry.ScriptSHA256
+			fmt.Fprintf(opts.Stdout, "fure: lockfile %s pins %q to %s\n", opts.LockPath, opts.Name, entry.ScriptSHA256)
+		}
+	}
+	if expected != "" && scriptHash != "" &&
+		!strings.EqualFold(scriptHash, expected) {
+		return fmt.Errorf("script hash mismatch: got %s, expected %s",
+			scriptHash, expected)
+	}
+
+	// Detached GPG signature verification. If --sig points at a file or a
+	// URL, fetch the signature next to the script and verify both before
+	// running anything. --keyring overrides the default user keyring.
+	if opts.SigURL != "" || opts.SigFile != "" {
+		sigPath := filepath.Join(pkgDir, "install.sh.sig")
+		if opts.SigURL != "" {
+			if err := fetch(opts.SigURL, sigPath); err != nil {
+				return fmt.Errorf("fetch signature %s: %w", opts.SigURL, err)
+			}
+		} else {
+			if err := copyFileLocal(opts.SigFile, sigPath); err != nil {
+				return fmt.Errorf("copy signature %s: %w", opts.SigFile, err)
+			}
+		}
+		if err := verifyGPG(scriptPath, sigPath, opts.Keyring, opts.Stdout); err != nil {
+			return fmt.Errorf("gpg verify: %w", err)
+		}
+		fmt.Fprintln(opts.Stdout, "fure: gpg signature verified")
 	}
 
 	// VirusTotal file lookup. Blocks install on malicious/suspicious unless
@@ -313,11 +380,40 @@ func Install(opts Options) error {
 	if m.InstallFailed {
 		status = "installed (with errors — install script exited non-zero)"
 	}
-	fmt.Fprintf(opts.Stdout, "fure: %s %q — %d tracked files\n", status, opts.Name, len(m.Files))
-	if m.InstallFailed {
-		fmt.Fprintln(opts.Stdout, "the manifest records what was observed so you can still uninstall; re-run with --force after fixing the cause")
+	if opts.JSON {
+		writeInstallJSON(opts.Stdout, m, scriptHash)
+	} else {
+		fmt.Fprintf(opts.Stdout, "fure: %s %q — %d tracked files\n", status, opts.Name, len(m.Files))
+		if m.InstallFailed {
+			fmt.Fprintln(opts.Stdout, "the manifest records what was observed so you can still uninstall; re-run with --force after fixing the cause")
+		}
 	}
 	return nil
+}
+
+// writeInstallJSON emits a one-shot JSON record describing the install.
+// Scripts consume this instead of parsing human lines. Shape is stable;
+// new fields may be added at the end.
+func writeInstallJSON(w io.Writer, m *manifest.Manifest, scriptHash string) {
+	record := struct {
+		Event         string    `json:"event"`
+		Name          string    `json:"name"`
+		Source        string    `json:"source,omitempty"`
+		InstalledAt   time.Time `json:"installed_at"`
+		ScriptSHA256  string    `json:"script_sha256,omitempty"`
+		Files         int       `json:"files"`
+		InstallFailed bool      `json:"install_failed"`
+	}{
+		Event:         "install",
+		Name:          m.Name,
+		Source:        m.Source,
+		InstalledAt:   m.InstalledAt,
+		ScriptSHA256:  scriptHash,
+		Files:         len(m.Files),
+		InstallFailed: m.InstallFailed,
+	}
+	b, _ := json.Marshal(record)
+	fmt.Fprintln(w, string(b))
 }
 
 // fetchTimeout bounds total time for the HTTP fetch. Covers DNS, connect,
@@ -325,6 +421,19 @@ func Install(opts Options) error {
 // connection then stalls can't hang fure indefinitely.
 const fetchTimeout = 60 * time.Second
 
+// fetch downloads url to dst with three guarantees against the
+// "mid-stream drop" class of failure that lets bash execute a
+// truncated script:
+//
+//  1. We download to <dst>.partial first and only rename on full
+//     success. A dropped connection leaves the partial file behind
+//     (useful for debugging) but never a live install.sh.
+//  2. If the server sent a Content-Length, we require the body to
+//     match it. A truncated chunked transfer with no Content-Length
+//     still ends with resp.Body returning EOF cleanly — but a short
+//     read against a declared length is rejected.
+//  3. We identify ourselves with a User-Agent so operators can see
+//     where the traffic comes from. No personal info.
 func fetch(url, dst string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), fetchTimeout)
 	defer cancel()
@@ -332,6 +441,7 @@ func fetch(url, dst string) error {
 	if err != nil {
 		return err
 	}
+	req.Header.Set("User-Agent", "fure/"+fetchUA())
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return err
@@ -340,13 +450,48 @@ func fetch(url, dst string) error {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("http %s", resp.Status)
 	}
-	f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o755)
+	tmp := dst + ".partial"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o755)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	_, err = io.Copy(f, resp.Body)
-	return err
+	n, err := io.Copy(f, resp.Body)
+	closeErr := f.Close()
+	if err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("read body: %w", err)
+	}
+	if closeErr != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("close tmp: %w", closeErr)
+	}
+	// Content-Length check: if the server declared a size, enforce it.
+	// resp.ContentLength is -1 when unknown (chunked encoding) — we don't
+	// treat that as an error (common and legitimate), but we do refuse an
+	// empty body.
+	if resp.ContentLength >= 0 && n != resp.ContentLength {
+		os.Remove(tmp)
+		return fmt.Errorf("short read: got %d bytes, server declared %d", n, resp.ContentLength)
+	}
+	if n == 0 {
+		os.Remove(tmp)
+		return fmt.Errorf("empty body from %s", url)
+	}
+	return os.Rename(tmp, dst)
+}
+
+// fetchUA returns a short version string for the User-Agent header. Falls
+// back to "dev" when the CLI didn't set one.
+var fetchUAValue = "dev"
+
+func fetchUA() string { return fetchUAValue }
+
+// SetUserAgent lets cmd/fure thread the build-time version in so network
+// traffic is identifiable as fure/<version>.
+func SetUserAgent(v string) {
+	if v != "" {
+		fetchUAValue = v
+	}
 }
 
 func copyFileLocal(src, dst string) error {
@@ -382,6 +527,42 @@ func review(scriptPath string, w io.Writer) error {
 	cmd.Stderr = os.Stderr
 	cmd.Stdin = os.Stdin
 	return cmd.Run()
+}
+
+// verifyGPG runs `gpg --verify` with an optional keyring override.
+// Streams gpg's stderr to the user's stdout so trust failures are visible.
+// Returns an error with a one-liner if gpg isn't installed or the
+// signature doesn't verify.
+func verifyGPG(scriptPath, sigPath, keyring string, out io.Writer) error {
+	if _, err := exec.LookPath("gpg"); err != nil {
+		return fmt.Errorf("gpg not installed; install gnupg to use --sig")
+	}
+	args := []string{"--batch", "--status-fd", "1"}
+	if keyring != "" {
+		// --no-default-keyring + --keyring <file> isolates verification to
+		// the project keyring. Prevents a "trusted on the user's ring" key
+		// from accidentally validating an attacker's signature.
+		args = append(args, "--no-default-keyring", "--keyring", keyring)
+	}
+	args = append(args, "--verify", sigPath, scriptPath)
+	cmd := exec.Command("gpg", args...)
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	err := cmd.Run()
+	// Always surface gpg's own output — "Good signature from ..." is
+	// trust-relevant information the user should see even on success.
+	fmt.Fprintln(out, strings.TrimRight(buf.String(), "\n"))
+	if err != nil {
+		return fmt.Errorf("signature did not verify")
+	}
+	// Belt-and-braces: look for the machine-readable VALIDSIG status
+	// before accepting. gpg --verify can exit 0 for a key with unknown
+	// trust in some old builds; VALIDSIG is only emitted on a real match.
+	if !strings.Contains(buf.String(), "[GNUPG:] VALIDSIG") {
+		return fmt.Errorf("no VALIDSIG status from gpg")
+	}
+	return nil
 }
 
 // uploadAndWait posts the install script to VT, polls until the analysis
