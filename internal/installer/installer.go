@@ -34,6 +34,7 @@ type Options struct {
 	Yes      bool          // skip confirmation
 	Force    bool          // if package exists, uninstall it first
 	NoVT     bool          // skip VirusTotal check even if an API key is set
+	VTUpload bool          // if hash is unknown to VT, upload the file for fresh analysis
 	Timeout  time.Duration // kill the install if it exceeds this; 0 = unlimited
 	Shell    string
 	ExtraEnv []string
@@ -92,6 +93,32 @@ func Install(opts Options) error {
 
 	scriptPath := filepath.Join(pkgDir, "install.sh")
 
+	apiKey := os.Getenv("FURE_VT_API_KEY")
+	vtEnabled := !opts.NoVT && apiKey != ""
+
+	// Pre-fetch URL check: ask VT whether the install URL itself is known
+	// before we download a single byte. Cheap, same rate-limit bucket as
+	// the hash check — no reason to skip it.
+	if vtEnabled && opts.URL != "" {
+		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		if vtRes, _ := vt.CheckURL(ctx, apiKey, opts.URL); vtRes != nil {
+			if vtRes.IsBlocker() {
+				fmt.Fprintf(opts.Stdout, "fure: URL check — %s\n", vtRes.Format())
+				if !opts.Yes {
+					if !confirm(opts.Stdin, opts.Stdout, "VirusTotal flagged this URL — download anyway?") {
+						cancel()
+						return errors.New("aborted by user after VT URL warning")
+					}
+				}
+			} else if vtRes.Verdict == vt.VerdictMalicious || vtRes.Verdict == vt.VerdictSuspicious {
+				// already handled
+			} else if vtRes.Verdict != vt.VerdictUnknown && vtRes.Verdict != vt.VerdictUnavailable {
+				fmt.Fprintf(opts.Stdout, "fure: URL check — %s\n", vtRes.Format())
+			}
+		}
+		cancel()
+	}
+
 	if opts.URL != "" {
 		if err := fetch(opts.URL, scriptPath); err != nil {
 			return fmt.Errorf("fetch %s: %w", opts.URL, err)
@@ -109,20 +136,25 @@ func Install(opts Options) error {
 		fmt.Fprintf(opts.Stdout, "fure: script sha256 = %s\n", scriptHash)
 	}
 
-	// VirusTotal lookup (opt-in via FURE_VT_API_KEY). Blocks the install
-	// only when verdict is malicious/suspicious AND user declines. When no
-	// key is set, print the GUI URL so the user can check manually.
+	// VirusTotal file lookup. Blocks install on malicious/suspicious unless
+	// the user confirms. If the hash is unknown AND --vt-upload is set, we
+	// upload the script and poll for a fresh analysis (slow — 30–120s).
 	if !opts.NoVT && scriptHash != "" {
-		apiKey := os.Getenv("FURE_VT_API_KEY")
 		if apiKey == "" {
 			fmt.Fprintf(opts.Stdout, "fure: VT not checked (no FURE_VT_API_KEY). Check manually: https://www.virustotal.com/gui/file/%s\n", scriptHash)
 		} else {
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			vtRes, _ := vt.Check(ctx, apiKey, scriptHash)
+			lookupCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			vtRes, _ := vt.Check(lookupCtx, apiKey, scriptHash)
 			cancel()
 			if vtRes != nil {
 				fmt.Fprintln(opts.Stdout, vtRes.Format())
-				if vtRes.IsBlocker() && !opts.Yes {
+				if vtRes.Verdict == vt.VerdictUnknown && opts.VTUpload {
+					vtRes = uploadAndWait(ctx, apiKey, scriptPath, opts.Stdout)
+					if vtRes != nil {
+						fmt.Fprintln(opts.Stdout, vtRes.Format())
+					}
+				}
+				if vtRes != nil && vtRes.IsBlocker() && !opts.Yes {
 					if !confirm(opts.Stdin, opts.Stdout, "VirusTotal flagged this file — run it anyway?") {
 						return errors.New("aborted by user after VT warning")
 					}
@@ -334,6 +366,29 @@ func review(scriptPath string, w io.Writer) error {
 	cmd.Stderr = os.Stderr
 	cmd.Stdin = os.Stdin
 	return cmd.Run()
+}
+
+// uploadAndWait posts the install script to VT, polls until the analysis
+// finishes (capped at 3 min), and returns the result. Caller still
+// decides whether to block.
+func uploadAndWait(parent context.Context, apiKey, path string, out io.Writer) *vt.Result {
+	fmt.Fprintln(out, "fure: VT hash unknown — uploading for fresh analysis…")
+	upCtx, upCancel := context.WithTimeout(parent, 90*time.Second)
+	id, err := vt.UploadFile(upCtx, apiKey, path)
+	upCancel()
+	if err != nil {
+		fmt.Fprintf(out, "fure: VT upload failed: %v\n", err)
+		return &vt.Result{Verdict: vt.VerdictUnavailable, Reason: err.Error()}
+	}
+	fmt.Fprintf(out, "fure: uploaded, waiting on engines (up to 3m)…\n")
+	waitCtx, waitCancel := context.WithTimeout(parent, 3*time.Minute)
+	defer waitCancel()
+	res, err := vt.WaitAnalysis(waitCtx, apiKey, id)
+	if err != nil {
+		fmt.Fprintf(out, "fure: VT analysis poll failed: %v\n", err)
+		return &vt.Result{Verdict: vt.VerdictUnavailable, Reason: err.Error()}
+	}
+	return res
 }
 
 // sudoRE matches an invocation of a privilege-escalation tool at a word

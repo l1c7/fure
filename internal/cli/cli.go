@@ -51,12 +51,16 @@ Common flags for install:
   --yes           skip the confirmation prompt
   --force         reinstall over an existing package
   --no-vt         skip VirusTotal check even if FURE_VT_API_KEY is set
+  --vt-upload     if VT hasn't seen the script, upload for fresh analysis
+                    (adds 30–120s; sends your script to VT — public install
+                    scripts only. Can also be set via FURE_VT_UPLOAD=1.)
   --shell SHELL   interpreter (default: bash)
   --timeout DUR   kill the install if it exceeds DUR (e.g. 10m); 0 = unlimited
 
 Environment:
   FURE_HOME              override data dir (default: $XDG_DATA_HOME/fure)
   FURE_VT_API_KEY        VirusTotal API key for script lookup
+  FURE_VT_UPLOAD=1       enable --vt-upload by default
   FURE_USE_STRACE=1      use the strace fallback tracer
   FURE_ALLOW_PREFIXES    colon-separated prefixes to allow despite blacklist
   FURE_MAX_BACKUP_MB     pre-image backup cap in MiB (default 100; 0 = unlimited)
@@ -111,6 +115,8 @@ func cmdInstall(args []string) error {
 	yes := fs.Bool("yes", false, "skip confirmation")
 	force := fs.Bool("force", false, "reinstall over an existing package")
 	noVT := fs.Bool("no-vt", false, "skip VirusTotal check even if FURE_VT_API_KEY is set")
+	vtUpload := fs.Bool("vt-upload", os.Getenv("FURE_VT_UPLOAD") == "1",
+		"if VT hasn't seen the script, upload it for fresh analysis (slow, privacy-sensitive)")
 	shell := fs.String("shell", "bash", "interpreter")
 	timeout := fs.Duration("timeout", 0, "kill the install if it exceeds this (e.g. 10m, 2h); 0 = unlimited")
 	if err := fs.Parse(flags); err != nil {
@@ -128,18 +134,19 @@ func cmdInstall(args []string) error {
 		url = positionals[1]
 	}
 	return installer.Install(installer.Options{
-		Name:    name,
-		URL:     url,
-		File:    *from,
-		Review:  *review,
-		Yes:     *yes,
-		Force:   *force,
-		NoVT:    *noVT,
-		Shell:   *shell,
-		Timeout: *timeout,
-		Stdout:  os.Stdout,
-		Stderr:  os.Stderr,
-		Stdin:   os.Stdin,
+		Name:     name,
+		URL:      url,
+		File:     *from,
+		Review:   *review,
+		Yes:      *yes,
+		Force:    *force,
+		NoVT:     *noVT,
+		VTUpload: *vtUpload,
+		Shell:    *shell,
+		Timeout:  *timeout,
+		Stdout:   os.Stdout,
+		Stderr:   os.Stderr,
+		Stdin:    os.Stdin,
 	})
 }
 
