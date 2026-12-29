@@ -10,9 +10,11 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/ferret/ferret/internal/manifest"
@@ -44,6 +46,12 @@ func Install(opts Options) error {
 	if opts.Name == "" {
 		return errors.New("install: name is required")
 	}
+	// Install sets up a cancellable context on SIGINT/SIGTERM. Ctrl-C
+	// propagates through tracker.Run (which kills the install's process
+	// group), Install returns, and our deferred pkgDir cleanup fires —
+	// instead of the default signal behavior which exits without defers.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	if opts.URL == "" && opts.File == "" {
 		return errors.New("install: provide a URL or --from file")
 	}
@@ -206,10 +214,14 @@ func Install(opts Options) error {
 		LogPath: logPath,
 		Env:     childEnv,
 		Timeout: opts.Timeout,
+		Ctx:     ctx,
 		Prescan: trackerPrescan,
 	}, backupDir)
 	if err != nil {
 		return fmt.Errorf("tracker: %w", err)
+	}
+	if ctx.Err() != nil {
+		return fmt.Errorf("install: interrupted (%v)", ctx.Err())
 	}
 
 	m := &manifest.Manifest{
@@ -225,12 +237,10 @@ func Install(opts Options) error {
 
 	manifestWritten = true
 
-	idx, err := manifest.LoadIndex()
-	if err != nil {
-		return err
-	}
-	idx.Upsert(m)
-	if err := idx.Save(); err != nil {
+	if err := manifest.WithIndexLock(func(idx *manifest.Index) error {
+		idx.Upsert(m)
+		return nil
+	}); err != nil {
 		return err
 	}
 
@@ -252,8 +262,19 @@ func Install(opts Options) error {
 	return nil
 }
 
+// fetchTimeout bounds total time for the HTTP fetch. Covers DNS, connect,
+// TLS handshake, and the full body read — a server that opens the
+// connection then stalls can't hang ferret indefinitely.
+const fetchTimeout = 60 * time.Second
+
 func fetch(url, dst string) error {
-	resp, err := http.Get(url)
+	ctx, cancel := context.WithTimeout(context.Background(), fetchTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return err
 	}

@@ -15,6 +15,7 @@
 package ptracer
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -44,6 +45,7 @@ type Options struct {
 	LogPath string
 	Env     []string // if non-nil, replaces the child's environment
 	Timeout time.Duration
+	Ctx     context.Context
 
 	Prescan map[string]*PrescanEntry
 }
@@ -111,11 +113,6 @@ func Run(opts Options, backupDir string) (*Result, error) {
 		return nil, err
 	}
 
-	initialCWD := opts.WorkDir
-	if initialCWD == "" {
-		initialCWD, _ = os.Getwd()
-	}
-
 	// ptrace binds to an OS thread; we must stay on it for the whole run.
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -155,7 +152,6 @@ func Run(opts Options, backupDir string) (*Result, error) {
 		maxBackup:   maxBackupBytes(),
 		log:         logW,
 	}
-	_ = initialCWD // kept for API compatibility; cwd is read live from /proc
 	// Seed prescan.
 	for p, pe := range opts.Prescan {
 		t := &touched{prescanned: true}
@@ -185,16 +181,29 @@ func Run(opts Options, backupDir string) (*Result, error) {
 		return nil, fmt.Errorf("resume: %w", err)
 	}
 
-	// Install timeout: when it fires, SIGKILL the install's process
-	// group. The tracer loop sees the group exit and returns.
-	var timedOut bool
+	// Install timeout AND outer-process SIGINT both land as a SIGKILL to
+	// the install's process group. The tracer loop sees ECHILD and
+	// returns normally, so our defers still run.
+	var timedOut, interrupted bool
+	pgid := rootPID
 	if opts.Timeout > 0 {
-		pgid := rootPID
 		timer := time.AfterFunc(opts.Timeout, func() {
 			timedOut = true
 			_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		})
 		defer timer.Stop()
+	}
+	if opts.Ctx != nil {
+		done := make(chan struct{})
+		defer close(done)
+		go func() {
+			select {
+			case <-opts.Ctx.Done():
+				interrupted = true
+				_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			case <-done:
+			}
+		}()
 	}
 
 	exitErr := traceLoop(st)
@@ -207,6 +216,8 @@ func Run(opts Options, backupDir string) (*Result, error) {
 	switch {
 	case timedOut:
 		result.ExitErr = fmt.Errorf("install timed out after %s", opts.Timeout)
+	case interrupted:
+		result.ExitErr = errors.New("install interrupted")
 	case exitErr != nil && !errors.Is(exitErr, errAllDone):
 		result.ExitErr = exitErr
 	case st.rootExitStatus != 0:
@@ -260,13 +271,16 @@ func Run(opts Options, backupDir string) (*Result, error) {
 			if h, _ := util.SHA256File(p); h != "" {
 				f.PostSHA256 = h
 			}
+			if t.firstOp == opChmod && t.preStat != nil {
+				f.PreMode = fmt.Sprintf("0%o", uint32(t.preStat.Mode))
+			}
 			f.Backup = t.backup
 			// With syscall-entry snapshotting the race is gone; we still
-			// guard against the case where our snapshot read saw the same
-			// content for structural reasons (empty file that ended empty).
-			if f.PreSHA256 != "" && f.PreSHA256 == f.PostSHA256 && !t.prescanned {
-				// Pre-image is correct per ptrace, but post matches: no
-				// net change. Skip the entry rather than confuse the user.
+			// guard against the case where content ended up identical. But
+			// chmod-only changes don't touch content, so skip the "no net
+			// change" filter when the first op was chmod.
+			if t.firstOp != opChmod &&
+				f.PreSHA256 != "" && f.PreSHA256 == f.PostSHA256 && !t.prescanned {
 				continue
 			}
 		case manifest.Deleted:

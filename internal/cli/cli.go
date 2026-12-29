@@ -32,6 +32,8 @@ Usage:
       --restore-modified             also revert MODIFIED / resurrect DELETED
       --force                        proceed even if drift is detected
       --dry-run                      print the plan without touching anything
+  ferret gc                          remove orphaned package dirs with no index entry
+      --yes                          delete without confirming
 
 Common flags for install:
   --from FILE     use a local script instead of a URL
@@ -70,6 +72,8 @@ func Run(args []string) error {
 		return cmdUninstall(args[1:])
 	case "which":
 		return cmdWhich(args[1:])
+	case "gc":
+		return cmdGC(args[1:])
 	default:
 		return fmt.Errorf("unknown command %q (try `ferret help`)", args[0])
 	}
@@ -277,6 +281,65 @@ func cmdWhich(args []string) error {
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", h.Pkg, h.Op, mode, h.Path)
 	}
 	return w.Flush()
+}
+
+// cmdGC removes package dirs under $FERRET_HOME/packages/ that have no
+// entry in index.json. These orphans are the residue of SIGKILLed or
+// externally-killed installs that bypassed our defer cleanup.
+func cmdGC(args []string) error {
+	fs := flag.NewFlagSet("gc", flag.ContinueOnError)
+	yes := fs.Bool("yes", false, "delete orphans without confirming")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	idx, err := manifest.LoadIndex()
+	if err != nil {
+		return err
+	}
+	pkgsDir := paths.PackagesDir()
+	entries, err := os.ReadDir(pkgsDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			fmt.Println("no package dir — nothing to collect")
+			return nil
+		}
+		return err
+	}
+	var orphans []string
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		if _, ok := idx.Packages[e.Name()]; !ok {
+			orphans = append(orphans, e.Name())
+		}
+	}
+	if len(orphans) == 0 {
+		fmt.Println("no orphans")
+		return nil
+	}
+	fmt.Println("orphaned package dirs:")
+	for _, o := range orphans {
+		fmt.Printf("  %s (%s)\n", o, filepath.Join(pkgsDir, o))
+	}
+	if !*yes {
+		fmt.Print("delete them? [y/N] ")
+		var ans string
+		fmt.Scanln(&ans)
+		if !strings.EqualFold(strings.TrimSpace(ans), "y") {
+			fmt.Println("aborted")
+			return nil
+		}
+	}
+	errs := 0
+	for _, o := range orphans {
+		if err := os.RemoveAll(filepath.Join(pkgsDir, o)); err != nil {
+			fmt.Fprintf(os.Stderr, "remove %s: %v\n", o, err)
+			errs++
+		}
+	}
+	fmt.Printf("gc: removed %d / %d orphans\n", len(orphans)-errs, len(orphans))
+	return nil
 }
 
 func cmdUninstall(args []string) error {

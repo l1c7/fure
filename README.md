@@ -46,6 +46,8 @@ ferret uninstall bun             # delete CREATED files, leave MODIFIED alone
 ferret uninstall bun --dry-run   # preview, touch nothing
 ferret uninstall bun --restore-modified   # also revert .bashrc-style changes
 ferret install bun --force ...   # reinstall over an existing package
+ferret install bun --timeout 10m # give up if the install hangs
+ferret gc                        # sweep orphaned package dirs (SIGKILLed installs)
 ```
 
 The install flow prints the script's SHA-256 and prompts before running.
@@ -125,6 +127,15 @@ sudo ferret uninstall foo
   writes. Check `ferret uninstall --dry-run` to see what it will touch.
 - **Shared files between packages** are refcounted — uninstalling one
   package won't delete a file another installed package also claims.
+- **Ownership changes aren't tracked.** `chmod` is recorded and
+  reversed by `--restore-modified`; `chown`/`chgrp` and xattrs are not
+  — uninstall won't restore the original owner.
+- **`mmap`-based writes are visible via the preceding `openat`**, so
+  classification is correct (we know the file was modified) but the
+  moment-of-change may be slightly after the open. The pre-image
+  snapshot still runs at `openat` entry, so backup content is right.
+- **External SIGKILL** on ferret (OOM, `kill -9`) can leave a package
+  dir behind without an index entry. Run `ferret gc` to sweep them.
 
 ## Branches
 

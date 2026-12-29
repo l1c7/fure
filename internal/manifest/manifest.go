@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"syscall"
 	"time"
 
 	"github.com/ferret/ferret/internal/paths"
@@ -28,9 +29,13 @@ type File struct {
 	PreSHA256  string `json:"pre_sha256,omitempty"`
 	PostSHA256 string `json:"post_sha256,omitempty"`
 	Mode       string `json:"mode,omitempty"`
-	IsDir      bool   `json:"is_dir,omitempty"`
-	IsLink     bool   `json:"is_link,omitempty"`
-	Backup     string `json:"backup,omitempty"`
+	// PreMode is the file's mode at install time, captured when the first
+	// op seen for the path is a mode-only change (chmod/fchmodat). Used by
+	// --restore-modified to revert the mode on uninstall.
+	PreMode string `json:"pre_mode,omitempty"`
+	IsDir   bool   `json:"is_dir,omitempty"`
+	IsLink  bool   `json:"is_link,omitempty"`
+	Backup  string `json:"backup,omitempty"`
 	// BackupUnreliable is set when strace's post-return reporting let the
 	// traced process rewrite the file before our snapshot copy ran, so the
 	// "pre-image" we stored actually matches the post-install content. The
@@ -136,6 +141,36 @@ func (i *Index) Upsert(m *Manifest) {
 }
 
 func (i *Index) Remove(name string) { delete(i.Packages, name) }
+
+// WithIndexLock holds an exclusive flock on index.json for the duration
+// of fn, which receives a freshly loaded Index. If fn returns nil the
+// index is saved; otherwise the on-disk file is left unchanged. The
+// lock serializes concurrent `ferret install`/`uninstall` invocations
+// that would otherwise race on read-modify-write.
+func WithIndexLock(fn func(*Index) error) error {
+	if err := os.MkdirAll(paths.DataDir(), 0o755); err != nil {
+		return err
+	}
+	lockPath := paths.IndexFile() + ".lock"
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return fmt.Errorf("flock %s: %w", lockPath, err)
+	}
+	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+
+	idx, err := LoadIndex()
+	if err != nil {
+		return err
+	}
+	if err := fn(idx); err != nil {
+		return err
+	}
+	return idx.Save()
+}
 
 // ListSorted returns index entries ordered by install time, newest first.
 func (i *Index) ListSorted() []IndexEntry {

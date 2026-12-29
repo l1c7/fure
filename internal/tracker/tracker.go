@@ -12,6 +12,7 @@ package tracker
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -49,6 +50,7 @@ func runPtrace(opts Options, backupDir string) (*Result, error) {
 		LogPath: opts.LogPath,
 		Env:     opts.Env,
 		Timeout: opts.Timeout,
+		Ctx:     opts.Ctx,
 		Prescan: ppre,
 	}, backupDir)
 	if err != nil {
@@ -84,6 +86,11 @@ type Options struct {
 
 	// Timeout, if > 0, kills the install process group when exceeded.
 	Timeout time.Duration
+
+	// Ctx, if non-nil, is watched for cancellation (e.g. SIGINT on the
+	// outer ferret process). On cancel the install process group is
+	// SIGKILL'd and Run returns.
+	Ctx context.Context
 
 	// Prescan maps absolute paths to their pre-install state (captured by
 	// package prescan). Entries cover the "likely-modified" config files
@@ -169,13 +176,26 @@ func Run(opts Options, backupDir string) (*Result, error) {
 
 	var timeoutTimer *time.Timer
 	timedOut := false
+	interrupted := false
+	pgid := cmd.Process.Pid
 	if opts.Timeout > 0 {
-		pgid := cmd.Process.Pid
 		timeoutTimer = time.AfterFunc(opts.Timeout, func() {
 			timedOut = true
 			_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		})
 		defer timeoutTimer.Stop()
+	}
+	if opts.Ctx != nil {
+		done := make(chan struct{})
+		defer close(done)
+		go func() {
+			select {
+			case <-opts.Ctx.Done():
+				interrupted = true
+				_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			case <-done:
+			}
+		}()
 	}
 
 	var logW io.Writer = io.Discard
@@ -263,8 +283,11 @@ func Run(opts Options, backupDir string) (*Result, error) {
 	if scanErr := scanner.Err(); scanErr != nil {
 		return nil, fmt.Errorf("read strace output: %w", scanErr)
 	}
-	if timedOut {
+	switch {
+	case timedOut:
 		waitErr = fmt.Errorf("install timed out after %s", opts.Timeout)
+	case interrupted:
+		waitErr = errors.New("install interrupted")
 	}
 	if waitErr != nil {
 		fmt.Fprintf(opts.Stderr, "ferret: install command exited with error: %v\n", waitErr)
@@ -311,6 +334,11 @@ func Run(opts Options, backupDir string) (*Result, error) {
 			f.PreSHA256 = t.preSHA
 			if h, _ := util.SHA256File(path); h != "" {
 				f.PostSHA256 = h
+			}
+			// Record pre-mode when the first op was mode-only, so uninstall
+			// --restore-modified can reverse a chmod.
+			if t.firstOp == parser.OpChmod && t.preStat != nil {
+				f.PreMode = fmt.Sprintf("0%o", uint32(t.preStat.Mode))
 			}
 			if f.PreSHA256 != "" && f.PreSHA256 == f.PostSHA256 && !t.prescanned {
 				// The in-flight snapshot copy raced with the install and

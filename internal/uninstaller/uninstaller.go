@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -138,6 +139,19 @@ func Uninstall(opts Options) (*Report, error) {
 				rep.SkippedModified = append(rep.SkippedModified, f.Path)
 				continue
 			}
+			// Chmod-only change: no backup, just a PreMode. Revert mode.
+			if f.Backup == "" && f.PreMode != "" {
+				if opts.DryRun {
+					rep.Restored = append(rep.Restored, f.Path)
+					continue
+				}
+				if err := chmodFromString(f.Path, f.PreMode); err != nil {
+					rep.Errors = append(rep.Errors, fmt.Sprintf("restore mode %s: %v", f.Path, err))
+				} else {
+					rep.Restored = append(rep.Restored, f.Path)
+				}
+				continue
+			}
 			if f.BackupUnreliable {
 				rep.Errors = append(rep.Errors, fmt.Sprintf("restore %s: backup is unreliable (tracer race; pre-image lost)", f.Path))
 				rep.SkippedModified = append(rep.SkippedModified, f.Path)
@@ -155,6 +169,9 @@ func Uninstall(opts Options) (*Report, error) {
 			if err := tracker.CopyFile(src, f.Path); err != nil {
 				rep.Errors = append(rep.Errors, fmt.Sprintf("restore %s: %v", f.Path, err))
 			} else {
+				if f.PreMode != "" {
+					_ = chmodFromString(f.Path, f.PreMode)
+				}
 				rep.Restored = append(rep.Restored, f.Path)
 			}
 		case manifest.Deleted:
@@ -215,10 +232,10 @@ func Uninstall(opts Options) (*Report, error) {
 		if err := os.RemoveAll(paths.PackageDir(opts.Name)); err != nil {
 			rep.Errors = append(rep.Errors, fmt.Sprintf("remove package dir: %v", err))
 		}
-		if idx, err := manifest.LoadIndex(); err == nil {
+		_ = manifest.WithIndexLock(func(idx *manifest.Index) error {
 			idx.Remove(opts.Name)
-			_ = idx.Save()
-		}
+			return nil
+		})
 	}
 
 	verb := "uninstalled"
@@ -254,6 +271,15 @@ func Uninstall(opts Options) (*Report, error) {
 		fmt.Fprintf(opts.Stderr, "  error: %s\n", e)
 	}
 	return rep, nil
+}
+
+// chmodFromString parses an octal mode string ("0644") and applies it.
+func chmodFromString(path, mode string) error {
+	n, err := strconv.ParseUint(mode, 8, 32)
+	if err != nil {
+		return err
+	}
+	return os.Chmod(path, os.FileMode(n))
 }
 
 // firstForeignOwnedPath walks the manifest's CREATED entries and returns
