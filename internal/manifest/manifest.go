@@ -42,6 +42,17 @@ type File struct {
 	// "pre-image" we stored actually matches the post-install content. The
 	// uninstaller refuses to restore from an unreliable backup.
 	BackupUnreliable bool `json:"backup_unreliable,omitempty"`
+	// ExternalOwner is set when the file belongs to another package
+	// manager (dpkg/rpm/pacman). Format: "dpkg:libssl-dev" or
+	// "rpm:openssl-libs". Uninstall skips files with this set and prints
+	// a hint to use the native package manager.
+	ExternalOwner string `json:"external_owner,omitempty"`
+	// AddedLines is the list of lines appended to this file during install,
+	// set for text files classified as Modified. When present, uninstall
+	// removes exactly these lines from the CURRENT content instead of
+	// restoring the whole-file backup — preserves user edits made between
+	// install and uninstall.
+	AddedLines []string `json:"added_lines,omitempty"`
 }
 
 type Manifest struct {

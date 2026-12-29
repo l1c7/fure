@@ -19,6 +19,7 @@ import (
 
 	"github.com/l1c7/fure/internal/manifest"
 	"github.com/l1c7/fure/internal/paths"
+	"github.com/l1c7/fure/internal/pkgowner"
 	"github.com/l1c7/fure/internal/prescan"
 	"github.com/l1c7/fure/internal/tracker"
 	"github.com/l1c7/fure/internal/uninstaller"
@@ -264,6 +265,21 @@ func Install(opts Options) error {
 		InstallFailed: res.ExitErr != nil,
 		Files:         res.Files,
 	}
+
+	// Detect files that another package manager already owns. For a
+	// script like `curl ... | bash` that runs `apt install libfoo`
+	// under the hood, every file apt dropped would otherwise be
+	// classified as "fure-owned" and deleted on uninstall — breaking
+	// anything else that depends on libfoo. We batch the lookup and
+	// stamp ExternalOwner on the manifest entry.
+	annotateExternalOwners(m)
+
+	// Compute line-level diffs for Modified text files. Having these
+	// lets uninstall remove exactly what the install added instead of
+	// clobbering user edits made since. Falls back silently when a
+	// file is binary or the pre-image isn't available.
+	annotateAddedLines(m, backupDir)
+
 	if err := m.Write(); err != nil {
 		return fmt.Errorf("write manifest: %w", err)
 	}
@@ -441,4 +457,94 @@ func confirm(r io.Reader, w io.Writer, prompt string) bool {
 	}
 	c := buf[0]
 	return c == 'y' || c == 'Y'
+}
+
+// annotateExternalOwners stamps m.Files[].ExternalOwner for files that
+// belong to another package manager. We only ask for paths that look
+// like system paths — asking dpkg about /home/user/.bashrc wastes time.
+func annotateExternalOwners(m *manifest.Manifest) {
+	var toCheck []string
+	for _, f := range m.Files {
+		if f.IsDir || f.Op != manifest.Created {
+			continue
+		}
+		if pkgowner.LooksSystemOwned(f.Path) {
+			toCheck = append(toCheck, f.Path)
+		}
+	}
+	if len(toCheck) == 0 {
+		return
+	}
+	owners := pkgowner.Query(toCheck)
+	for i := range m.Files {
+		if o, ok := owners[m.Files[i].Path]; ok {
+			m.Files[i].ExternalOwner = o
+		}
+	}
+}
+
+// annotateAddedLines computes a line-level diff for every Modified text
+// file whose pre-image is available in backupDir. Stores m.Files[i].AddedLines
+// so uninstall can remove exactly those lines from the then-current content.
+func annotateAddedLines(m *manifest.Manifest, backupDir string) {
+	for i := range m.Files {
+		f := &m.Files[i]
+		if f.Op != manifest.Modified || f.Backup == "" || f.BackupUnreliable {
+			continue
+		}
+		backupPath := filepath.Join(backupDir, f.Backup)
+		pre, err := os.ReadFile(backupPath)
+		if err != nil {
+			continue
+		}
+		post, err := os.ReadFile(f.Path)
+		if err != nil {
+			continue
+		}
+		if !isText(pre) || !isText(post) {
+			continue
+		}
+		added := appendedLines(string(pre), string(post))
+		if added != nil {
+			f.AddedLines = added
+		}
+	}
+}
+
+// appendedLines returns the suffix of `post` beyond `pre` when post is
+// exactly pre + some number of extra lines. Returns nil for any other
+// kind of edit (mid-file insertion, line deletion, rewrite) — we don't
+// try to be clever there; the whole-file restore path handles those.
+func appendedLines(pre, post string) []string {
+	if !strings.HasPrefix(post, pre) {
+		return nil
+	}
+	suffix := post[len(pre):]
+	if suffix == "" {
+		return nil
+	}
+	// Normalize: drop trailing empty from split, keep one leading \n
+	// if pre didn't end with one (so the new content is distinct lines).
+	lines := strings.Split(suffix, "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	if len(lines) == 0 {
+		return nil
+	}
+	return lines
+}
+
+// isText is a quick heuristic: UTF-8ish and no NUL bytes in the first 8KiB.
+func isText(b []byte) bool {
+	n := len(b)
+	if n > 8192 {
+		n = 8192
+	}
+	for _, c := range b[:n] {
+		if c == 0 {
+			return false
+		}
+	}
+	return true
 }

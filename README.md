@@ -61,6 +61,10 @@ fure upgrade bun               # re-fetch the source URL, reinstall if changed
 fure uninstall bun             # delete CREATED files, leave MODIFIED alone
 fure uninstall bun --dry-run   # preview, touch nothing
 fure uninstall bun --restore-modified   # also revert .bashrc-style changes
+fure uninstall bun --no-service-cleanup # skip systemctl/udev/cron reloads
+fure drift bun                 # files changed/added since install (self-updates, first-run)
+fure drift --all               # drift for every installed package
+fure dryrun foo https://.../install.sh  # run inside a bwrap sandbox; nothing persists
 fure install bun --force ...   # reinstall over an existing package
 fure install bun --timeout 10m # give up if the install hangs
 fure clean --older-than 720h   # report pre-image backups older than 30d
@@ -71,6 +75,34 @@ fure gc                        # sweep orphaned package dirs (SIGKILLed installs
 The install flow prints the script's SHA-256 and prompts before running.
 Use `--yes` to skip the prompt, `--review` to page through the script
 first.
+
+## What fure handles beyond raw file deletion
+
+- **Nested package managers.** Files that `apt`/`dnf`/`pacman` already
+  own are flagged in the manifest and left alone on uninstall — removing
+  them would strand whatever else depends on the native package. The
+  uninstall output tells you the exact `apt remove` / `dnf remove` /
+  `pacman -R` command to run if you also want the system package gone.
+- **systemd / udev / cron.** Before deleting a tracked `.service`,
+  `.timer`, `.rules` or `/etc/cron.d/*`, fure runs `systemctl stop +
+  disable`, reloads `udevadm`, and reloads cron — so you don't end up
+  with orphan running processes or dangling `.wants/` symlinks. Pass
+  `--no-service-cleanup` to bypass.
+- **Line-level dotfile revert.** For text files appended during install
+  (classic `~/.bashrc` additions), fure records the exact added lines.
+  `uninstall --restore-modified` removes those specific lines wherever
+  they appear in the file — user edits added above or below survive.
+  Falls back to whole-file restore when the appended block isn't found
+  verbatim (user reformatted it).
+- **Drift detection.** `fure drift <name>` surfaces files that changed
+  or were added under an install's dirs after the fact: self-updating
+  tools like `rustup`/`uv`/`deno` that rewrite themselves later, or
+  first-run config dirs the binary creates on its own.
+- **Sandboxed dry-run.** `fure dryrun <name> <url>` runs the install
+  inside a bubblewrap sandbox with tmpfs over every writable system
+  root. The script executes end-to-end, fure reports what it *would*
+  have touched, and the real filesystem stays untouched. Requires
+  `bubblewrap` installed.
 
 ## VirusTotal
 
@@ -104,6 +136,7 @@ $XDG_DATA_HOME/fure/   (or ~/.local/share/fure/, or $FURE_HOME)
 ```
 FURE_HOME              override data dir (default: $XDG_DATA_HOME/fure)
 FURE_VT_API_KEY        VirusTotal API key for script lookup
+FURE_VT_UPLOAD=1       enable --vt-upload by default (sends unknown scripts to VT)
 FURE_USE_STRACE=1      use the strace fallback tracer instead of ptrace
 FURE_ALLOW_PREFIXES    colon-separated prefixes to allow despite blacklist
 FURE_MAX_BACKUP_MB     cap for pre-image backup size (default 100; 0 = unlimited)

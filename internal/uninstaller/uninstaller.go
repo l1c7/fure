@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -21,12 +22,13 @@ import (
 )
 
 type Options struct {
-	Name            string
-	RestoreModified bool
-	Force           bool // ignore drift, proceed anyway
-	DryRun          bool
-	Stdout          io.Writer
-	Stderr          io.Writer
+	Name              string
+	RestoreModified   bool
+	Force             bool // ignore drift, proceed anyway
+	DryRun            bool
+	NoServiceCleanup  bool // skip the systemctl stop/disable + udev/cron reloads
+	Stdout            io.Writer
+	Stderr            io.Writer
 }
 
 type Report struct {
@@ -35,7 +37,8 @@ type Report struct {
 	DirsKept        []string // created by install, left behind because non-empty
 	Restored        []string
 	SkippedModified []string
-	SkippedShared   []string // another package also owns this path; refuse to delete
+	SkippedShared   []string          // another fure package also owns this path
+	SkippedPM       map[string]string // path -> "dpkg:<pkg>" — owned by a native PM
 	Drift           []string
 	Missing         []string
 	Errors          []string
@@ -50,7 +53,7 @@ func Uninstall(opts Options) (*Report, error) {
 		return nil, fmt.Errorf("load manifest: %w", err)
 	}
 
-	rep := &Report{}
+	rep := &Report{SkippedPM: map[string]string{}}
 
 	// Privilege gate: if any CREATED file or dir is owned by a user other
 	// than the one running fure, we won't be able to delete it. Fail
@@ -90,6 +93,14 @@ func Uninstall(opts Options) (*Report, error) {
 		}
 		cur, _ := util.SHA256File(f.Path)
 		if cur != "" && cur != expected {
+			// Soften drift for the append-and-user-added-more case: if we
+			// have a line-level diff for this file and the current tail
+			// still ends with our appended lines, the user's change is
+			// above our additions. We can revert cleanly without losing
+			// user edits, so don't treat this as drift.
+			if f.Op == manifest.Modified && len(f.AddedLines) > 0 && currentContainsAddedLines(f.Path, f.AddedLines) {
+				continue
+			}
 			rep.Drift = append(rep.Drift, f.Path)
 		}
 	}
@@ -106,6 +117,23 @@ func Uninstall(opts Options) (*Report, error) {
 	// Build a set of paths owned by *other* packages so shared files are
 	// kept in place instead of being deleted out from under another install.
 	otherOwners := otherPackageOwners(opts.Name)
+
+	// Pre-pass: classify any files-about-to-be-removed that belong to a
+	// running system service manager (systemd units, cron drops, udev
+	// rules). We stop + disable units *before* deleting their files so we
+	// don't leave orphaned processes and dangling wants/ symlinks; we
+	// batch udev/cron reloads to run after all deletions.
+	svcPlan := planServiceCleanup(m)
+	if !opts.NoServiceCleanup && !opts.DryRun && os.Geteuid() == 0 {
+		for _, unit := range svcPlan.units {
+			if err := systemctl("stop", unit); err != nil {
+				rep.Errors = append(rep.Errors, fmt.Sprintf("systemctl stop %s: %v", unit, err))
+			}
+			if err := systemctl("disable", unit); err != nil {
+				rep.Errors = append(rep.Errors, fmt.Sprintf("systemctl disable %s: %v", unit, err))
+			}
+		}
+	}
 
 	// Process files deepest-first so parent dirs become empty before we rmdir.
 	var createdDirs []string
@@ -124,6 +152,12 @@ func Uninstall(opts Options) (*Report, error) {
 			}
 			if owners := otherOwners[f.Path]; len(owners) > 0 {
 				rep.SkippedShared = append(rep.SkippedShared, fmt.Sprintf("%s (also owned by %s)", f.Path, strings.Join(owners, ", ")))
+				continue
+			}
+			if f.ExternalOwner != "" {
+				// A native package manager owns this file. Deleting it
+				// would strand whatever else depends on that package.
+				rep.SkippedPM[f.Path] = f.ExternalOwner
 				continue
 			}
 			if opts.DryRun {
@@ -165,6 +199,18 @@ func Uninstall(opts Options) (*Report, error) {
 			if opts.DryRun {
 				rep.Restored = append(rep.Restored, f.Path)
 				continue
+			}
+			// Line-level revert path: if we recorded the exact lines
+			// appended during install, remove only those from the file's
+			// current content. Preserves anything the user added between
+			// install and uninstall. Falls back to whole-file restore if
+			// the diff didn't cleanly apply.
+			if len(f.AddedLines) > 0 {
+				if ok, err := removeAppendedLines(f.Path, f.AddedLines); err == nil && ok {
+					rep.Restored = append(rep.Restored, f.Path)
+					continue
+				}
+				// otherwise fall through to whole-file restore
 			}
 			src := filepath.Join(manifest.BackupDir(opts.Name), f.Backup)
 			if err := tracker.CopyFile(src, f.Path); err != nil {
@@ -229,6 +275,24 @@ func Uninstall(opts Options) (*Report, error) {
 		}
 	}
 
+	// Post-deletion reloads. Units are already stopped above; this tells
+	// systemd/udev/cron that the files are gone so they don't keep stale
+	// state. Harmless if the respective daemon isn't installed.
+	if !opts.NoServiceCleanup && !opts.DryRun && os.Geteuid() == 0 {
+		if svcPlan.systemdReload {
+			_ = systemctl("daemon-reload")
+			_ = systemctl("reset-failed")
+		}
+		if svcPlan.udevReload {
+			_ = runCmd("udevadm", "control", "--reload")
+			_ = runCmd("udevadm", "trigger")
+		}
+		if svcPlan.cronReload {
+			// cron re-reads /etc/cron.d on SIGHUP, which systemctl triggers.
+			_ = systemctl("reload", "cron")
+		}
+	}
+
 	if !opts.DryRun {
 		if err := os.RemoveAll(paths.PackageDir(opts.Name)); err != nil {
 			rep.Errors = append(rep.Errors, fmt.Sprintf("remove package dir: %v", err))
@@ -241,6 +305,19 @@ func Uninstall(opts Options) (*Report, error) {
 			Time: time.Now().UTC(), Action: "uninstall", Package: opts.Name,
 			Files: len(rep.DeletedFiles),
 		})
+	}
+
+	if len(svcPlan.units) > 0 {
+		action := "stopped + disabled"
+		if opts.NoServiceCleanup {
+			action = "left running (--no-service-cleanup)"
+		} else if os.Geteuid() != 0 {
+			action = "left running (not root)"
+		} else if opts.DryRun {
+			action = "would stop + disable"
+		}
+		fmt.Fprintf(opts.Stdout, "fure: %d systemd unit(s) %s: %s\n",
+			len(svcPlan.units), action, strings.Join(svcPlan.units, " "))
 	}
 
 	verb := "uninstalled"
@@ -257,6 +334,35 @@ func Uninstall(opts Options) (*Report, error) {
 		fmt.Fprintln(opts.Stdout, "shared paths left in place:")
 		for _, s := range rep.SkippedShared {
 			fmt.Fprintf(opts.Stdout, "  %s\n", s)
+		}
+	}
+	if len(rep.SkippedPM) > 0 {
+		// Group by owner: "dpkg:libssl-dev" → files
+		byPkg := map[string][]string{}
+		for p, owner := range rep.SkippedPM {
+			byPkg[owner] = append(byPkg[owner], p)
+		}
+		var owners []string
+		for o := range byPkg {
+			owners = append(owners, o)
+		}
+		sort.Strings(owners)
+		fmt.Fprintf(opts.Stdout, "\nkept (%d file(s) owned by a native package manager — deleting would break the host):\n", len(rep.SkippedPM))
+		for _, o := range owners {
+			fmt.Fprintf(opts.Stdout, "  %s:\n", o)
+			sort.Strings(byPkg[o])
+			for _, p := range byPkg[o] {
+				fmt.Fprintf(opts.Stdout, "    %s\n", p)
+			}
+			// Suggest the right removal command.
+			switch {
+			case strings.HasPrefix(o, "dpkg:"):
+				fmt.Fprintf(opts.Stdout, "    to remove: sudo apt remove %s\n", strings.TrimPrefix(o, "dpkg:"))
+			case strings.HasPrefix(o, "rpm:"):
+				fmt.Fprintf(opts.Stdout, "    to remove: sudo dnf remove %s\n", strings.TrimPrefix(o, "rpm:"))
+			case strings.HasPrefix(o, "pacman:"):
+				fmt.Fprintf(opts.Stdout, "    to remove: sudo pacman -R %s\n", strings.TrimPrefix(o, "pacman:"))
+			}
 		}
 	}
 
@@ -336,6 +442,144 @@ func otherPackageOwners(self string) map[string][]string {
 		}
 	}
 	return out
+}
+
+// servicePlan is what planServiceCleanup computes once from the manifest.
+// units: systemd unit names (filename with .service/.timer/... kept) to
+// stop + disable. systemdReload/udevReload/cronReload: whether we need
+// to poke each daemon after the files are gone.
+type servicePlan struct {
+	units         []string
+	systemdReload bool
+	udevReload    bool
+	cronReload    bool
+}
+
+// planServiceCleanup inspects the CREATED files of the manifest and
+// decides which services/daemons are touched by the uninstall.
+// Only files on their way out count — modified files are left as-is
+// (we don't disable a service just because a drop-in changed).
+func planServiceCleanup(m *manifest.Manifest) servicePlan {
+	plan := servicePlan{}
+	seen := map[string]bool{}
+	for _, f := range m.Files {
+		if f.IsDir || f.Op != manifest.Created {
+			continue
+		}
+		dir, base := filepath.Dir(f.Path), filepath.Base(f.Path)
+		// Systemd units — only the primary system paths; .wants/.requires
+		// symlinks will fall out naturally after disable + daemon-reload.
+		if isSystemdDir(dir) && isSystemdUnit(base) {
+			if !seen[base] {
+				plan.units = append(plan.units, base)
+				seen[base] = true
+			}
+			plan.systemdReload = true
+			continue
+		}
+		// Udev rules.
+		if dir == "/etc/udev/rules.d" || dir == "/lib/udev/rules.d" || dir == "/usr/lib/udev/rules.d" {
+			plan.udevReload = true
+			continue
+		}
+		// Cron drops.
+		if dir == "/etc/cron.d" {
+			plan.cronReload = true
+		}
+	}
+	sort.Strings(plan.units)
+	return plan
+}
+
+func isSystemdDir(dir string) bool {
+	switch dir {
+	case "/etc/systemd/system",
+		"/usr/lib/systemd/system",
+		"/lib/systemd/system":
+		return true
+	}
+	return false
+}
+
+func isSystemdUnit(name string) bool {
+	for _, ext := range []string{".service", ".socket", ".timer", ".path", ".target", ".mount", ".automount"} {
+		if strings.HasSuffix(name, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+// systemctl runs the given systemctl verb on an argument. It returns
+// nil if systemctl isn't installed (the unit path then just doesn't
+// exist on this system; nothing to clean up).
+func systemctl(args ...string) error {
+	if _, err := exec.LookPath("systemctl"); err != nil {
+		return nil
+	}
+	return runCmd("systemctl", args...)
+}
+
+func runCmd(name string, args ...string) error {
+	if _, err := exec.LookPath(name); err != nil {
+		return nil
+	}
+	cmd := exec.Command(name, args...)
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	return cmd.Run()
+}
+
+// currentContainsAddedLines reports whether the on-disk file at path
+// contains the exact block of appended lines anywhere. Matches
+// removeAppendedLines' two accepted forms (with and without a trailing
+// newline on the final line).
+func currentContainsAddedLines(path string, added []string) bool {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	return findAddedBlock(string(data), added) >= 0
+}
+
+// findAddedBlock returns the start index of the appended block in content,
+// or -1 if not found. Checks the two forms the install may have produced.
+func findAddedBlock(content string, added []string) int {
+	with := strings.Join(added, "\n") + "\n"
+	if i := strings.Index(content, with); i >= 0 {
+		return i
+	}
+	without := strings.Join(added, "\n")
+	return strings.Index(content, without)
+}
+
+// removeAppendedLines removes the exact block of appended lines from path,
+// wherever it appears (install appended at the tail, but the user may have
+// added more content afterwards — we still strip only our own additions).
+// Returns (true, nil) on success, (false, nil) if the block isn't found
+// verbatim (user reformatted it; fall back to whole-file restore).
+func removeAppendedLines(path string, added []string) (bool, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false, err
+	}
+	content := string(data)
+	// Prefer the newline-terminated form so the preceding line's newline
+	// is kept and the overall line structure stays intact.
+	for _, block := range []string{strings.Join(added, "\n") + "\n", strings.Join(added, "\n")} {
+		i := strings.Index(content, block)
+		if i < 0 {
+			continue
+		}
+		trimmed := content[:i] + content[i+len(block):]
+		st, _ := os.Stat(path)
+		mode := os.FileMode(0o644)
+		if st != nil {
+			mode = st.Mode().Perm()
+		}
+		return true, os.WriteFile(path, []byte(trimmed), mode)
+	}
+	return false, nil
 }
 
 func removeFile(path string) error {

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -40,6 +41,11 @@ Usage:
       --restore-modified             also revert MODIFIED / resurrect DELETED
       --force                        proceed even if drift is detected
       --dry-run                      print the plan without touching anything
+      --no-service-cleanup           skip systemctl stop/disable + udev/cron reloads
+  fure drift <name>                report files changed/added since install
+      --roots PATHS                  colon-separated extra dirs to scan
+      --all                          scan every installed package
+  fure dryrun <name> <url|FILE>    run install in a bwrap sandbox; nothing persists
   fure clean                       prune pre-image backups older than --older-than
       --older-than DUR               e.g. 720h (30d); default: report only
       --yes                          delete without confirming
@@ -113,6 +119,10 @@ func Run(args []string) error {
 		return cmdClean(args[1:])
 	case "gc":
 		return cmdGC(args[1:])
+	case "drift":
+		return cmdDrift(args[1:])
+	case "dryrun":
+		return cmdDryRun(args[1:])
 	default:
 		return fmt.Errorf("unknown command %q (try `fure help`)", args[0])
 	}
@@ -696,6 +706,7 @@ func cmdUninstall(args []string) error {
 	restore := fs.Bool("restore-modified", false, "revert modified files and resurrect deleted ones")
 	force := fs.Bool("force", false, "proceed even if drift is detected")
 	dryRun := fs.Bool("dry-run", false, "report what would change without touching the filesystem")
+	noSvc := fs.Bool("no-service-cleanup", false, "don't stop/disable systemd units or reload udev/cron before deleting their files")
 	if err := fs.Parse(flags); err != nil {
 		return err
 	}
@@ -703,15 +714,173 @@ func cmdUninstall(args []string) error {
 		return errors.New("uninstall: missing <name>")
 	}
 	_, err := uninstaller.Uninstall(uninstaller.Options{
-		Name:            positionals[0],
-		RestoreModified: *restore,
-		Force:           *force,
-		DryRun:          *dryRun,
-		Stdout:          os.Stdout,
-		Stderr:          os.Stderr,
+		Name:             positionals[0],
+		RestoreModified:  *restore,
+		Force:            *force,
+		DryRun:           *dryRun,
+		NoServiceCleanup: *noSvc,
+		Stdout:           os.Stdout,
+		Stderr:           os.Stderr,
 	})
 	return err
 }
+
+// cmdDrift reports what has changed on disk since a package was installed:
+// files recorded in the manifest that are now missing or have a different
+// hash, plus new files found under the directories the install created
+// (self-update droppings, first-run config files). Read-only.
+func cmdDrift(args []string) error {
+	positionals, flags := splitPositionalFlags(args, map[string]bool{
+		"--roots": true, "-roots": true,
+	})
+	fs := flag.NewFlagSet("drift", flag.ContinueOnError)
+	rootsFlag := fs.String("roots", "",
+		"colon-separated extra dirs to scan for new files (otherwise: dirs created by the install)")
+	all := fs.Bool("all", false, "scan every install's dirs, not just one package")
+	if err := fs.Parse(flags); err != nil {
+		return err
+	}
+	if !*all && len(positionals) == 0 {
+		return errors.New("drift: missing <name> (or pass --all)")
+	}
+	var names []string
+	if *all {
+		idx, err := manifest.LoadIndex()
+		if err != nil {
+			return err
+		}
+		for n := range idx.Packages {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+	} else {
+		names = positionals
+	}
+	for _, name := range names {
+		if err := reportDrift(name, *rootsFlag); err != nil {
+			fmt.Fprintf(os.Stderr, "fure: drift %s: %v\n", name, err)
+		}
+	}
+	return nil
+}
+
+func reportDrift(name, extraRoots string) error {
+	m, err := manifest.Load(name)
+	if err != nil {
+		return err
+	}
+	tracked := map[string]manifest.File{}
+	dirs := map[string]bool{}
+	for _, f := range m.Files {
+		tracked[f.Path] = f
+		if f.IsDir && f.Op == manifest.Created {
+			dirs[f.Path] = true
+		}
+	}
+
+	var missing, changed, userMod []string
+
+	for _, f := range m.Files {
+		if f.IsDir {
+			continue
+		}
+		st, err := os.Lstat(f.Path)
+		if err != nil {
+			if os.IsNotExist(err) && f.Op == manifest.Created {
+				missing = append(missing, f.Path)
+			}
+			continue
+		}
+		if st.IsDir() {
+			continue
+		}
+		var expected string
+		switch f.Op {
+		case manifest.Created:
+			expected = f.SHA256
+		case manifest.Modified:
+			expected = f.PostSHA256
+		}
+		if expected == "" {
+			continue
+		}
+		cur, _ := util.SHA256File(f.Path)
+		if cur == "" || cur == expected {
+			continue
+		}
+		if f.Op == manifest.Modified {
+			userMod = append(userMod, f.Path)
+		} else {
+			changed = append(changed, f.Path)
+		}
+	}
+
+	// Find new files: walk every created dir plus any user-supplied roots.
+	roots := map[string]bool{}
+	for d := range dirs {
+		roots[d] = true
+	}
+	if extraRoots != "" {
+		for _, r := range strings.Split(extraRoots, ":") {
+			if r != "" {
+				roots[r] = true
+			}
+		}
+	}
+	var newFiles []string
+	for root := range roots {
+		filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			if _, ok := tracked[p]; !ok {
+				newFiles = append(newFiles, p)
+			}
+			return nil
+		})
+	}
+
+	sort.Strings(missing)
+	sort.Strings(changed)
+	sort.Strings(userMod)
+	sort.Strings(newFiles)
+
+	fmt.Printf("drift %q — tracked %d files, %d dirs\n", name, len(tracked)-len(dirs), len(dirs))
+	if len(missing)+len(changed)+len(userMod)+len(newFiles) == 0 {
+		fmt.Println("  no drift")
+		return nil
+	}
+	if len(missing) > 0 {
+		fmt.Printf("  missing (%d) — tracked files now gone:\n", len(missing))
+		for _, p := range missing {
+			fmt.Printf("    %s\n", p)
+		}
+	}
+	if len(changed) > 0 {
+		fmt.Printf("  changed (%d) — tracked files with a different hash now:\n", len(changed))
+		for _, p := range changed {
+			fmt.Printf("    %s\n", p)
+		}
+	}
+	if len(userMod) > 0 {
+		fmt.Printf("  user-edited (%d) — files you'd restored-from-modified are different now:\n", len(userMod))
+		for _, p := range userMod {
+			fmt.Printf("    %s\n", p)
+		}
+	}
+	if len(newFiles) > 0 {
+		fmt.Printf("  new (%d) — files inside install dirs that weren't there at install time:\n", len(newFiles))
+		for _, p := range newFiles {
+			fmt.Printf("    %s\n", p)
+		}
+		fmt.Println("  (these look like self-updates or first-run files; `fure uninstall` won't remove them)")
+	}
+	return nil
+}
+
+// cmdDryRun is implemented in dryrun.go (feature #44). Placeholder: the
+// compile guard; the real implementation is defined there.
+func cmdDryRun(args []string) error { return cmdDryRunImpl(args) }
 
 // splitPositionalFlags separates positional args from flags, understanding
 // which flags take a value (passed in valueFlags). Supports --flag=value too.

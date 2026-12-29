@@ -235,3 +235,115 @@ func TestUninstallDrift(t *testing.T) {
 		t.Fatalf("force should succeed: %v", err)
 	}
 }
+
+func TestPlanServiceCleanup(t *testing.T) {
+	m := &manifest.Manifest{
+		Files: []manifest.File{
+			{Path: "/etc/systemd/system/foo.service", Op: manifest.Created},
+			{Path: "/etc/systemd/system/foo.timer", Op: manifest.Created},
+			{Path: "/etc/systemd/system/multi-user.target.wants/foo.service", Op: manifest.Created}, // symlink, ignored
+			{Path: "/lib/systemd/system/bar.service", Op: manifest.Created},
+			{Path: "/etc/udev/rules.d/99-foo.rules", Op: manifest.Created},
+			{Path: "/etc/cron.d/foo", Op: manifest.Created},
+			{Path: "/usr/local/bin/foo", Op: manifest.Created}, // not a service
+			{Path: "/etc/systemd/system/foo.service", Op: manifest.Modified}, // modified != removed
+		},
+	}
+	// Add one dup to ensure dedupe.
+	m.Files = append(m.Files, manifest.File{Path: "/etc/systemd/system/foo.service", Op: manifest.Created})
+
+	p := planServiceCleanup(m)
+	want := map[string]bool{"foo.service": true, "foo.timer": true, "bar.service": true}
+	got := map[string]bool{}
+	for _, u := range p.units {
+		got[u] = true
+	}
+	for k := range want {
+		if !got[k] {
+			t.Errorf("missing unit %q in plan", k)
+		}
+	}
+	// The wants/ symlink should NOT show up as its own unit — the
+	// systemd dir filter excludes subdirectories.
+	if got["foo.service"] && len(p.units) > 3 {
+		t.Errorf("unexpected extras: %v", p.units)
+	}
+	if !p.systemdReload {
+		t.Error("systemdReload should be true")
+	}
+	if !p.udevReload {
+		t.Error("udevReload should be true")
+	}
+	if !p.cronReload {
+		t.Error("cronReload should be true")
+	}
+}
+
+func TestPlanServiceCleanup_empty(t *testing.T) {
+	m := &manifest.Manifest{Files: []manifest.File{
+		{Path: "/usr/local/bin/foo", Op: manifest.Created},
+	}}
+	p := planServiceCleanup(m)
+	if len(p.units) != 0 || p.systemdReload || p.udevReload || p.cronReload {
+		t.Errorf("expected empty plan, got %+v", p)
+	}
+}
+
+func TestRemoveAppendedLines_matches(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "bashrc")
+	initial := "# user content\nexport EDITOR=nvim\n"
+	added := []string{`export PATH="$HOME/.myapp/bin:$PATH"`, `source ~/.myapp/completions`}
+	content := initial + strings.Join(added, "\n") + "\n"
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ok, err := removeAppendedLines(p, added)
+	if err != nil || !ok {
+		t.Fatalf("expected success, got ok=%v err=%v", ok, err)
+	}
+	got, _ := os.ReadFile(p)
+	if string(got) != initial {
+		t.Errorf("after revert:\n%q\nwant:\n%q", string(got), initial)
+	}
+}
+
+func TestRemoveAppendedLines_userTouchedIt(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "bashrc")
+	// User modified the appended lines — our clean removal must refuse.
+	got := "# user content\nexport PATH=\"$HOME/.myapp/bin:custom:$PATH\"\n"
+	if err := os.WriteFile(p, []byte(got), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ok, err := removeAppendedLines(p, []string{`export PATH="$HOME/.myapp/bin:$PATH"`})
+	if err != nil {
+		t.Fatalf("err=%v", err)
+	}
+	if ok {
+		t.Error("expected ok=false when user modified the appended line")
+	}
+	after, _ := os.ReadFile(p)
+	if string(after) != got {
+		t.Errorf("file was modified despite ok=false")
+	}
+}
+
+func TestRemoveAppendedLines_noTrailingNewline(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "profile")
+	initial := "hi\n"
+	added := []string{"line1", "line2"}
+	content := initial + strings.Join(added, "\n") // no trailing newline
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ok, err := removeAppendedLines(p, added)
+	if err != nil || !ok {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+	got, _ := os.ReadFile(p)
+	if string(got) != initial {
+		t.Errorf("after revert: %q, want %q", got, initial)
+	}
+}
