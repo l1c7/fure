@@ -56,7 +56,14 @@ func runPtrace(opts Options, backupDir string) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Result{Files: res.Files, BackupDir: res.BackupDir, ExitErr: res.ExitErr}, nil
+	return &Result{
+		Files:        res.Files,
+		BackupDir:    res.BackupDir,
+		ExitErr:      res.ExitErr,
+		IoUringSeen:  res.IoUringSeen,
+		EvadedChecks: res.EvadedChecks,
+		SideEffects:  res.SideEffects,
+	}, nil
 }
 
 type touched struct {
@@ -124,6 +131,13 @@ type Result struct {
 	// Tracker still returns the files it observed; installer decides what
 	// to do with a partial install.
 	ExitErr error
+
+	// Non-filesystem observations from ptracer. The strace path leaves
+	// them empty — strace sees these too but we don't currently parse
+	// them out of the log (left as a TODO for the strace fallback).
+	IoUringSeen  bool
+	EvadedChecks []string
+	SideEffects  map[string]int
 }
 
 func Run(opts Options, backupDir string) (*Result, error) {
@@ -341,10 +355,16 @@ func Run(opts Options, backupDir string) (*Result, error) {
 			if h, _ := util.SHA256File(path); h != "" {
 				f.PostSHA256 = h
 			}
-			// Record pre-mode when the first op was mode-only, so uninstall
-			// --restore-modified can reverse a chmod.
-			if t.firstOp == parser.OpChmod && t.preStat != nil {
+			// Metadata capture for Modified files. Mirrors ptracer: always
+			// take mode + owner + xattrs on Modified so uninstall can revert
+			// chmod/chown/chgrp/setxattr even when they coincide.
+			if t.preStat != nil {
 				f.PreMode = fmt.Sprintf("0%o", uint32(t.preStat.Mode))
+				f.PreUID = t.preStat.UID
+				f.PreGID = t.preStat.GID
+				if len(t.preStat.Xattrs) > 0 {
+					f.PreXattrs = t.preStat.Xattrs
+				}
 			}
 			if f.PreSHA256 != "" && f.PreSHA256 == f.PostSHA256 && !t.prescanned {
 				// The in-flight snapshot copy raced with the install and
@@ -441,7 +461,10 @@ func classify(t *touched, postExists bool) (manifest.FileOp, bool) {
 const sha256Empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 // maxBackupBytes returns the pre-image copy limit in bytes. Defaults to
-// 100 MiB; override via FURE_MAX_BACKUP_MB. 0 means "no limit".
+// 1 GiB; override via FURE_MAX_BACKUP_MB. 0 means "no limit". Raised
+// from 100 MiB in v0.4: on a CoW filesystem the backup is a reflink and
+// costs nothing, so the old cap was artificial; on a non-CoW fs the user
+// can still constrain it via the env var.
 func maxBackupBytes() int64 {
 	if v := os.Getenv("FURE_MAX_BACKUP_MB"); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
@@ -449,7 +472,7 @@ func maxBackupBytes() int64 {
 			return n * 1024 * 1024
 		}
 	}
-	return 100 * 1024 * 1024
+	return 1024 * 1024 * 1024
 }
 
 func uniqueBackupName(path string, used map[string]int) string {
@@ -467,6 +490,12 @@ func uniqueBackupName(path string, used map[string]int) string {
 
 // CopyFile copies src to dst preserving mode. Used by the installer path to
 // snapshot pre-images, and by the uninstaller to restore them.
+//
+// On copy-on-write filesystems (btrfs, xfs with reflink=1, bcachefs) we
+// try FICLONE first — a zero-cost reflink that captures a stable snapshot
+// of src even if src gets rewritten later. If the ioctl fails (wrong fs,
+// cross-fs copy, kernel too old) we fall back to a regular byte copy.
+// Either way, a short-circuited copy leaves no tmpfile behind.
 func CopyFile(src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
@@ -482,6 +511,19 @@ func CopyFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
+	// Try reflink first. FICLONE is "copy whole file". Zero data moved;
+	// src keeps its blocks, dst gets new references to them, writes to
+	// either one allocate new blocks (CoW).
+	const FICLONE = 0x40049409
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, out.Fd(), FICLONE, in.Fd()); errno == 0 {
+		if err := out.Close(); err != nil {
+			os.Remove(tmp)
+			return err
+		}
+		return os.Rename(tmp, dst)
+	}
+	// Reflink unavailable (ENOTSUP/EXDEV/EOPNOTSUPP/EINVAL on non-CoW
+	// filesystems, EBADF if fds don't play together). Fall back.
 	if _, err := io.Copy(out, in); err != nil {
 		out.Close()
 		os.Remove(tmp)

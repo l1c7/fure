@@ -63,6 +63,13 @@ type Result struct {
 	Files     []manifest.File
 	BackupDir string
 	ExitErr   error
+
+	// Signals the tracer picked up outside the file-op pipeline. Propagated
+	// through tracker.Result to the installer, which stamps them on the
+	// manifest's warnings/side-effects fields.
+	IoUringSeen  bool
+	EvadedChecks []string
+	SideEffects  map[string]int
 }
 
 type op string
@@ -277,8 +284,17 @@ func Run(opts Options, backupDir string) (*Result, error) {
 			if h, _ := util.SHA256File(p); h != "" {
 				f.PostSHA256 = h
 			}
-			if t.firstOp == opChmod && t.preStat != nil {
+			// Metadata capture: always record owner + mode at install time
+			// for a Modified file, so uninstall can revert chown/chgrp/chmod
+			// even when they happen together (previously only chmod-only
+			// was captured). Xattrs come along for the ride.
+			if t.preStat != nil {
 				f.PreMode = fmt.Sprintf("0%o", uint32(t.preStat.Mode))
+				f.PreUID = t.preStat.UID
+				f.PreGID = t.preStat.GID
+				if len(t.preStat.Xattrs) > 0 {
+					f.PreXattrs = t.preStat.Xattrs
+				}
 			}
 			f.Backup = t.backup
 			// With syscall-entry snapshotting the race is gone; we still
@@ -295,6 +311,14 @@ func Run(opts Options, backupDir string) (*Result, error) {
 		}
 		result.Files = append(result.Files, f)
 	}
+	result.IoUringSeen = st.ioUringSeen
+	result.EvadedChecks = append([]string(nil), st.evadedChecks...)
+	if len(st.sideEffects) > 0 {
+		result.SideEffects = map[string]int{}
+		for k, v := range st.sideEffects {
+			result.SideEffects[k] = v
+		}
+	}
 	return result, nil
 }
 
@@ -310,10 +334,18 @@ type state struct {
 	backupDir   string
 	maxBackup   int64
 	log         io.Writer
+
+	// signals collected across the whole trace, surfaced in the manifest
+	// so uninstall can warn the user that what fure recorded is less than
+	// what actually happened.
+	ioUringSeen  bool              // installer set up an io_uring; fs ops via the ring are invisible
+	evadedChecks []string          // paths like /proc/self/status the installer peeked at
+	sideEffects  map[string]int    // state-changing binaries invoked (modprobe, iptables, ...) with call count
 }
 
 // maxBackupBytes mirrors tracker.maxBackupBytes; kept local to avoid a
-// cycle. Returns 100 MiB by default; override with FURE_MAX_BACKUP_MB.
+// cycle. Returns 1 GiB by default; override with FURE_MAX_BACKUP_MB.
+// Raised from 100 MiB in v0.4 — CoW reflinks make most backups free.
 func maxBackupBytes() int64 {
 	if v := os.Getenv("FURE_MAX_BACKUP_MB"); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
@@ -321,7 +353,7 @@ func maxBackupBytes() int64 {
 			return n * 1024 * 1024
 		}
 	}
-	return 100 * 1024 * 1024
+	return 1024 * 1024 * 1024
 }
 
 var errAllDone = errors.New("ptracer: tracee tree exited")
@@ -447,16 +479,43 @@ func entrySyscall(st *state, t *tracee, r *regs) {
 			pathArg = 0
 			flags = argAt(r, 1)
 		}
+		// Peek the path regardless of flags, so we can notice tracer-
+		// evasion probes (/proc/self/status, /proc/<pid>/status). Those
+		// are read-only — the install isn't modifying anything — but
+		// are how an installer figures out it's being watched.
+		rawPath := peekString(t.pid, uintptr(argAt(r, pathArg)))
+		if isTracerProbe(rawPath) {
+			noteEvasion(st, rawPath)
+		}
 		if !anyWriteFlag(flags) {
 			return
 		}
-		path := resolveAt(t, dirfd, peekString(t.pid, uintptr(argAt(r, pathArg))))
+		path := resolveAt(t, dirfd, rawPath)
 		if path == "" {
 			return
 		}
 		t.pendingPath = path
 		t.pendingOp = classifyOpen(flags)
 		snapshotIfNew(st, path)
+	case sysIoUringSetup:
+		// The installer is about to do I/O through a ring buffer we
+		// can't see with ptrace. Record it; the install proceeds but the
+		// manifest will warn that what we tracked may be incomplete.
+		noteIoUring(st)
+	case sysExecve, sysExecveat:
+		var argvPtr uint64
+		if num == sysExecveat {
+			argvPtr = argAt(r, 2)
+		} else {
+			argvPtr = argAt(r, 1)
+		}
+		// Only care about the binary name, which argv[0] is a fine
+		// proxy for (and much cheaper than resolving the exe path).
+		if argv0 := peekArgv0(t.pid, uintptr(argvPtr)); argv0 != "" {
+			if name := sideEffectBinary(argv0); name != "" {
+				noteSideEffect(st, name)
+			}
+		}
 	case sysCreat:
 		path := resolveAbs(t, peekString(t.pid, uintptr(argAt(r, 0))))
 		if path == "" {
@@ -829,4 +888,99 @@ func copyFile(src, dst string) error {
 		return err
 	}
 	return os.Rename(tmp, dst)
+}
+
+// peekArgv0 reads argv[0] from a tracee at argvPtr (a char **).
+// Returns "" on any error (tracee memory not readable, null argv).
+func peekArgv0(pid int, argvPtr uintptr) string {
+	if argvPtr == 0 {
+		return ""
+	}
+	word := make([]byte, 8)
+	n, err := syscall.PtracePeekData(pid, argvPtr, word)
+	if err != nil || n < 8 {
+		return ""
+	}
+	// Little-endian 64-bit pointer.
+	var ptr uintptr
+	for i := 7; i >= 0; i-- {
+		ptr = (ptr << 8) | uintptr(word[i])
+	}
+	if ptr == 0 {
+		return ""
+	}
+	return peekString(pid, ptr)
+}
+
+// isTracerProbe matches paths an installer reads to detect ptrace.
+func isTracerProbe(p string) bool {
+	if p == "/proc/self/status" {
+		return true
+	}
+	if !strings.HasPrefix(p, "/proc/") || !strings.HasSuffix(p, "/status") {
+		return false
+	}
+	mid := p[len("/proc/") : len(p)-len("/status")]
+	// numeric pid?
+	if mid == "" {
+		return false
+	}
+	for _, c := range mid {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// sideEffectBinary returns the canonical name of a known state-changing
+// binary if argv0 matches, otherwise "". We match on basename so
+// /sbin/modprobe and /usr/sbin/modprobe both count.
+func sideEffectBinary(argv0 string) string {
+	// argv0 may be a plain basename (PATH lookup) or a full path.
+	base := argv0
+	if i := strings.LastIndexByte(argv0, '/'); i >= 0 {
+		base = argv0[i+1:]
+	}
+	switch base {
+	case "modprobe", "insmod", "rmmod",
+		"iptables", "ip6tables", "nft", "ufw", "firewall-cmd",
+		"useradd", "usermod", "userdel", "groupadd", "groupmod", "groupdel",
+		"gsettings", "dconf",
+		"systemctl",
+		"sysctl",
+		"chcon", "semanage", "setsebool",
+		"update-alternatives":
+		return base
+	}
+	return ""
+}
+
+func noteIoUring(st *state) {
+	st.mu.Lock()
+	st.ioUringSeen = true
+	st.mu.Unlock()
+}
+
+func noteEvasion(st *state, path string) {
+	st.mu.Lock()
+	// Dedupe — an installer typically reads /proc/self/status once per
+	// child process; we don't want a hundred entries for one check.
+	for _, p := range st.evadedChecks {
+		if p == path {
+			st.mu.Unlock()
+			return
+		}
+	}
+	st.evadedChecks = append(st.evadedChecks, path)
+	st.mu.Unlock()
+}
+
+func noteSideEffect(st *state, name string) {
+	st.mu.Lock()
+	if st.sideEffects == nil {
+		st.sideEffects = map[string]int{}
+	}
+	st.sideEffects[name]++
+	st.mu.Unlock()
 }

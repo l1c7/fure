@@ -330,7 +330,27 @@ func Install(opts Options) error {
 		InstalledAt:   time.Now().UTC(),
 		ScriptSHA256:  scriptHash,
 		InstallFailed: res.ExitErr != nil,
+		IoUringSeen:   res.IoUringSeen,
+		EvadedChecks:  res.EvadedChecks,
+		SideEffects:   res.SideEffects,
 		Files:         res.Files,
+	}
+
+	// Surface the signals immediately — the user should hear about io_uring
+	// or anti-debug probes before `fure list` ever runs.
+	if res.IoUringSeen {
+		fmt.Fprintln(opts.Stderr, "fure: WARNING — install opened an io_uring; file ops through the ring were invisible to the tracer. Manifest may be incomplete.")
+	}
+	if len(res.EvadedChecks) > 0 {
+		fmt.Fprintf(opts.Stderr, "fure: WARNING — install probed %d tracer-detection path(s): %s\n",
+			len(res.EvadedChecks), strings.Join(res.EvadedChecks, ", "))
+	}
+	if len(res.SideEffects) > 0 {
+		var parts []string
+		for b, n := range res.SideEffects {
+			parts = append(parts, fmt.Sprintf("%s×%d", b, n))
+		}
+		fmt.Fprintf(opts.Stdout, "fure: install also invoked: %s — uninstall won't reverse these\n", strings.Join(parts, ", "))
 	}
 
 	// Detect files that another package manager already owns. For a

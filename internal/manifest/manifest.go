@@ -34,9 +34,20 @@ type File struct {
 	// op seen for the path is a mode-only change (chmod/fchmodat). Used by
 	// --restore-modified to revert the mode on uninstall.
 	PreMode string `json:"pre_mode,omitempty"`
-	IsDir   bool   `json:"is_dir,omitempty"`
-	IsLink  bool   `json:"is_link,omitempty"`
-	Backup  string `json:"backup,omitempty"`
+	// PreUID / PreGID are the file's owner at install time. Captured on
+	// Modified entries whenever a pre-image snapshot ran — not only on
+	// chown-specific ops — so a mode+owner change still gets both reversed.
+	// -1 means "unset" (either the snapshot didn't run or we deliberately
+	// skipped UID capture because the file was created by the install).
+	PreUID int `json:"pre_uid,omitempty"`
+	PreGID int `json:"pre_gid,omitempty"`
+	// PreXattrs: xattr name → hex-encoded bytes, captured for Modified
+	// regular files. Restored verbatim on uninstall. Empty map (omitted
+	// here) means the file had no xattrs at install time.
+	PreXattrs map[string]string `json:"pre_xattrs,omitempty"`
+	IsDir     bool              `json:"is_dir,omitempty"`
+	IsLink    bool              `json:"is_link,omitempty"`
+	Backup    string            `json:"backup,omitempty"`
 	// BackupUnreliable is set when strace's post-return reporting let the
 	// traced process rewrite the file before our snapshot copy ran, so the
 	// "pre-image" we stored actually matches the post-install content. The
@@ -66,7 +77,18 @@ type Manifest struct {
 	// manifest is still written (so the partial install can be cleaned up)
 	// but `list` surfaces the state and uninstall prints a warning.
 	InstallFailed bool   `json:"install_failed,omitempty"`
-	Files         []File `json:"files"`
+	// IoUringSeen, EvadedChecks, SideEffects are tracer signals surfaced
+	// at manifest-write so uninstall can tell the user what fure did NOT
+	// capture. IoUringSeen → fs ops via io_uring were invisible to the
+	// tracer; the file list may be incomplete. EvadedChecks → the install
+	// peeked at /proc/*/status (classic anti-debug probe) — treat the
+	// script with extra suspicion. SideEffects → counts of state-changing
+	// binaries the install invoked (modprobe, iptables, useradd, …) whose
+	// effects fure cannot reverse.
+	IoUringSeen  bool           `json:"io_uring_seen,omitempty"`
+	EvadedChecks []string       `json:"evaded_checks,omitempty"`
+	SideEffects  map[string]int `json:"side_effects,omitempty"`
+	Files        []File         `json:"files"`
 }
 
 func (m *Manifest) Write() error {

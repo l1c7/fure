@@ -103,6 +103,30 @@ first.
   fure drift --all --json | jq '.[].new[]'
   ```
 
+## Observability into what fure can't reverse
+
+An honest tracer should tell you about the things it **can't** fix as
+clearly as the things it can. fure surfaces three categories at install
+and again at uninstall:
+
+- **Non-fs side effects.** When an install invokes `modprobe`,
+  `iptables`, `nft`, `ufw`, `firewall-cmd`, `useradd`/`groupadd` and
+  friends, `systemctl`, `sysctl`, `gsettings`, `dconf`, `semanage`, or
+  `update-alternatives`, fure records the call in the manifest. Install
+  prints a summary; uninstall reprints it so you know what was NOT
+  reversed (`uninstall won't undo an iptables rule`). The underlying
+  files are still tracked and removed; the runtime state changes are
+  on you.
+- **io_uring.** If the install opens a ring (`io_uring_setup`), file
+  operations through that ring bypass ptrace entirely — the manifest
+  will be incomplete. fure WARNs at install and prints a reminder at
+  uninstall so you treat the file list as a lower bound, not a complete
+  record.
+- **Tracer-detection probes.** An install that reads `/proc/self/status`
+  or `/proc/<pid>/status` is checking whether it's being watched.
+  That's not necessarily malicious (some binaries just do it) but it's
+  noteworthy. fure records every probed path and WARNs at install time.
+
 ## What fure handles beyond raw file deletion
 
 - **Nested package managers.** Files that `apt`/`dnf`/`pacman` already
@@ -121,10 +145,24 @@ first.
   they appear in the file — user edits added above or below survive.
   Falls back to whole-file restore when the appended block isn't found
   verbatim (user reformatted it).
+- **Full metadata revert.** For every Modified file fure now captures
+  mode, uid, gid, and extended attributes (xattrs) at install time —
+  not just chmod. `uninstall --restore-modified` reverses all of them.
+  Running as root is required to chown; non-root uninstall silently
+  skips the owner change (the mode/xattr restore still happens).
+- **Reflink pre-image backups.** On copy-on-write filesystems (btrfs,
+  xfs with `reflink=1`, bcachefs) fure uses `FICLONE` to snapshot the
+  pre-image at zero data cost. Falls back to a byte copy on non-CoW
+  storage. Default size cap is now 1 GiB (was 100 MiB); override with
+  `FURE_MAX_BACKUP_MB`.
 - **Drift detection.** `fure drift <name>` surfaces files that changed
   or were added under an install's dirs after the fact: self-updating
   tools like `rustup`/`uv`/`deno` that rewrite themselves later, or
-  first-run config dirs the binary creates on its own.
+  first-run config dirs the binary creates on its own. It also
+  auto-probes `~/.cache/<name>`, `~/.config/<name>`,
+  `~/.local/share/<name>`, and `~/.local/state/<name>` by default, so
+  runtime artifacts a tool creates outside its install dir still show
+  up. Pass `--no-auto-roots` to disable.
 - **Sandboxed dry-run.** `fure dryrun <name> <url>` runs the install
   inside a bubblewrap sandbox with tmpfs over every writable system
   root. The script executes end-to-end, fure reports what it *would*
@@ -166,7 +204,7 @@ FURE_VT_API_KEY        VirusTotal API key for script lookup
 FURE_VT_UPLOAD=1       enable --vt-upload by default (sends unknown scripts to VT)
 FURE_USE_STRACE=1      use the strace fallback tracer instead of ptrace
 FURE_ALLOW_PREFIXES    colon-separated prefixes to allow despite blacklist
-FURE_MAX_BACKUP_MB     cap for pre-image backup size (default 100; 0 = unlimited)
+FURE_MAX_BACKUP_MB     cap for pre-image backup size (default 1024; 0 = unlimited)
 ```
 
 ## How it works

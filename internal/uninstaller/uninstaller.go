@@ -176,17 +176,15 @@ func Uninstall(opts Options) (*Report, error) {
 				rep.SkippedModified = append(rep.SkippedModified, f.Path)
 				continue
 			}
-			// Chmod-only change: no backup, just a PreMode. Revert mode.
-			if f.Backup == "" && f.PreMode != "" {
+			// Metadata-only change: no file backup, but we have mode/owner/
+			// xattrs to restore.
+			if f.Backup == "" && (f.PreMode != "" || f.PreUID != 0 || f.PreGID != 0 || len(f.PreXattrs) > 0) {
 				if opts.DryRun {
 					rep.Restored = append(rep.Restored, f.Path)
 					continue
 				}
-				if err := chmodFromString(f.Path, f.PreMode); err != nil {
-					rep.Errors = append(rep.Errors, fmt.Sprintf("restore mode %s: %v", f.Path, err))
-				} else {
-					rep.Restored = append(rep.Restored, f.Path)
-				}
+				restoreMetadata(f, &rep.Errors)
+				rep.Restored = append(rep.Restored, f.Path)
 				continue
 			}
 			if f.BackupUnreliable {
@@ -209,6 +207,9 @@ func Uninstall(opts Options) (*Report, error) {
 			// the diff didn't cleanly apply.
 			if len(f.AddedLines) > 0 {
 				if ok, err := removeAppendedLines(f.Path, f.AddedLines); err == nil && ok {
+					// Mode/owner/xattrs still need to roll back — the install
+					// may have both appended AND chmod'd.
+					restoreMetadata(f, &rep.Errors)
 					rep.Restored = append(rep.Restored, f.Path)
 					continue
 				}
@@ -218,9 +219,7 @@ func Uninstall(opts Options) (*Report, error) {
 			if err := tracker.CopyFile(src, f.Path); err != nil {
 				rep.Errors = append(rep.Errors, fmt.Sprintf("restore %s: %v", f.Path, err))
 			} else {
-				if f.PreMode != "" {
-					_ = chmodFromString(f.Path, f.PreMode)
-				}
+				restoreMetadata(f, &rep.Errors)
 				rep.Restored = append(rep.Restored, f.Path)
 			}
 		case manifest.Deleted:
@@ -391,6 +390,15 @@ func Uninstall(opts Options) (*Report, error) {
 			fmt.Fprintf(opts.Stdout, "  %s\n", d)
 		}
 	}
+	if len(m.SideEffects) > 0 {
+		fmt.Fprintln(opts.Stdout, "install-time side effects fure did NOT reverse:")
+		for binName, n := range m.SideEffects {
+			fmt.Fprintf(opts.Stdout, "  %s (invoked %d time(s))\n", binName, n)
+		}
+	}
+	if m.IoUringSeen {
+		fmt.Fprintln(opts.Stdout, "note: this install used io_uring — file ops through the ring were never tracked and are NOT in the list above.")
+	}
 	if len(rep.SkippedModified) > 0 && !opts.RestoreModified {
 		fmt.Fprintln(opts.Stdout, "modified files left in place (re-run with --restore-modified to revert):")
 		for _, p := range rep.SkippedModified {
@@ -401,6 +409,30 @@ func Uninstall(opts Options) (*Report, error) {
 		fmt.Fprintf(opts.Stderr, "  error: %s\n", e)
 	}
 	return rep, nil
+}
+
+// restoreMetadata applies mode + owner + xattrs recorded on the manifest
+// entry back onto f.Path. Each sub-step errors independently so a chmod
+// failure doesn't stop an xattr restore. Errors are appended to errs.
+func restoreMetadata(f manifest.File, errs *[]string) {
+	if f.PreMode != "" {
+		if err := chmodFromString(f.Path, f.PreMode); err != nil {
+			*errs = append(*errs, fmt.Sprintf("restore mode %s: %v", f.Path, err))
+		}
+	}
+	// Only chown if we have a usable non-zero uid/gid. 0,0 is ambiguous —
+	// could be "unset" or "really root" — and we almost always run as the
+	// owner anyway, so changing to 0 silently would be the wrong move.
+	if (f.PreUID != 0 || f.PreGID != 0) && os.Geteuid() == 0 {
+		if err := os.Lchown(f.Path, f.PreUID, f.PreGID); err != nil {
+			*errs = append(*errs, fmt.Sprintf("restore owner %s: %v", f.Path, err))
+		}
+	}
+	if len(f.PreXattrs) > 0 {
+		if err := util.SetXattrs(f.Path, f.PreXattrs); err != nil {
+			*errs = append(*errs, fmt.Sprintf("restore xattrs %s: %v", f.Path, err))
+		}
+	}
 }
 
 // chmodFromString parses an octal mode string ("0644") and applies it.

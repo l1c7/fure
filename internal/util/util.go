@@ -8,6 +8,8 @@ import (
 	"os/user"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"syscall"
 )
 
 // SudoUserIDs returns (uid, gid, ok) for SUDO_USER when fure is running
@@ -94,6 +96,12 @@ type StatInfo struct {
 	IsDir  bool
 	IsLink bool
 	Size   int64
+	UID    int
+	GID    int
+	// Xattrs: name → hex-encoded bytes. Hex so it round-trips cleanly
+	// through JSON. Empty when the file has no extended attributes or
+	// when the filesystem doesn't support them.
+	Xattrs map[string]string
 }
 
 func Stat(path string) (*StatInfo, error) {
@@ -101,10 +109,77 @@ func Stat(path string) (*StatInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &StatInfo{
+	si := &StatInfo{
 		Mode:   st.Mode().Perm(),
 		IsDir:  st.IsDir(),
 		IsLink: st.Mode()&os.ModeSymlink != 0,
 		Size:   st.Size(),
-	}, nil
+	}
+	if sys, ok := st.Sys().(*syscall.Stat_t); ok {
+		si.UID = int(sys.Uid)
+		si.GID = int(sys.Gid)
+	}
+	// Symlinks can carry xattrs (rare) but reading them needs lgetxattr.
+	// We only read xattrs for regular files — that's the useful case for
+	// installers (capabilities, SELinux labels). Errors are non-fatal.
+	if st.Mode().IsRegular() {
+		if xa, err := readXattrs(path); err == nil && len(xa) > 0 {
+			si.Xattrs = xa
+		}
+	}
+	return si, nil
+}
+
+// readXattrs lists every xattr on path and returns a name→hex(value) map.
+// Uses syscall.Listxattr/Getxattr so we don't pull in x/sys/unix.
+func readXattrs(path string) (map[string]string, error) {
+	// First call: size of the name list.
+	sz, err := syscall.Listxattr(path, nil)
+	if err != nil || sz == 0 {
+		return nil, err
+	}
+	buf := make([]byte, sz)
+	n, err := syscall.Listxattr(path, buf)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for _, name := range strings.Split(strings.TrimRight(string(buf[:n]), "\x00"), "\x00") {
+		if name == "" {
+			continue
+		}
+		vsz, err := syscall.Getxattr(path, name, nil)
+		if err != nil {
+			continue
+		}
+		val := make([]byte, vsz)
+		m, err := syscall.Getxattr(path, name, val)
+		if err != nil {
+			continue
+		}
+		out[name] = hex.EncodeToString(val[:m])
+	}
+	return out, nil
+}
+
+// SetXattrs writes xattrs (name → hex-encoded value) to path, replacing
+// whatever was there. Returns the first error from a per-attr setxattr
+// but keeps going so the user sees every problem.
+func SetXattrs(path string, xa map[string]string) error {
+	var first error
+	for name, hexVal := range xa {
+		val, err := hex.DecodeString(hexVal)
+		if err != nil {
+			if first == nil {
+				first = err
+			}
+			continue
+		}
+		if err := syscall.Setxattr(path, name, val, 0); err != nil {
+			if first == nil {
+				first = err
+			}
+		}
+	}
+	return first
 }

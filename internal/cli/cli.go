@@ -84,7 +84,7 @@ Environment:
   FURE_VT_UPLOAD=1       enable --vt-upload by default
   FURE_USE_STRACE=1      use the strace fallback tracer
   FURE_ALLOW_PREFIXES    colon-separated prefixes to allow despite blacklist
-  FURE_MAX_BACKUP_MB     pre-image backup cap in MiB (default 100; 0 = unlimited)
+  FURE_MAX_BACKUP_MB     pre-image backup cap in MiB (default 1024; 0 = unlimited)
 `
 
 // version is populated at startup by SetVersion; defaults to "dev".
@@ -829,6 +829,7 @@ func cmdDrift(args []string) error {
 	rootsFlag := fs.String("roots", "",
 		"colon-separated extra dirs to scan for new files (otherwise: dirs created by the install)")
 	all := fs.Bool("all", false, "scan every install's dirs, not just one package")
+	noAuto := fs.Bool("no-auto-roots", false, "skip the automatic ~/.cache/<name>, ~/.config/<name>, ~/.local/share/<name>, ~/.local/state/<name> probe")
 	emitJSON := fs.Bool("json", false, "output a JSON array of per-package drift reports")
 	if err := fs.Parse(flags); err != nil {
 		return err
@@ -849,6 +850,7 @@ func cmdDrift(args []string) error {
 	} else {
 		names = positionals
 	}
+	autoRoots := !*noAuto
 	if *emitJSON {
 		type report struct {
 			Name     string   `json:"name"`
@@ -862,7 +864,7 @@ func cmdDrift(args []string) error {
 		}
 		var out []report
 		for _, name := range names {
-			r := computeDrift(name, *rootsFlag)
+			r := computeDrift(name, mergeRoots(*rootsFlag, name, autoRoots))
 			rep := report{
 				Name:    name,
 				Tracked: r.tracked,
@@ -880,11 +882,39 @@ func cmdDrift(args []string) error {
 		return writeJSON(out)
 	}
 	for _, name := range names {
-		if err := reportDrift(name, *rootsFlag); err != nil {
+		if err := reportDrift(name, mergeRoots(*rootsFlag, name, autoRoots)); err != nil {
 			fmt.Fprintf(os.Stderr, "fure: drift %s: %v\n", name, err)
 		}
 	}
 	return nil
+}
+
+// mergeRoots combines the user-supplied --roots value with automatic
+// per-package runtime dirs: ~/.cache/<name>, ~/.config/<name>,
+// ~/.local/share/<name>, ~/.local/state/<name>. Only dirs that actually
+// exist are included — WalkDir on a missing dir is cheap but we'd rather
+// not log misleading "nothing new" lines.
+func mergeRoots(userRoots, name string, auto bool) string {
+	parts := []string{}
+	if userRoots != "" {
+		parts = append(parts, userRoots)
+	}
+	if auto {
+		home, err := os.UserHomeDir()
+		if err == nil && home != "" {
+			for _, p := range []string{
+				filepath.Join(home, ".cache", name),
+				filepath.Join(home, ".config", name),
+				filepath.Join(home, ".local", "share", name),
+				filepath.Join(home, ".local", "state", name),
+			} {
+				if st, err := os.Stat(p); err == nil && st.IsDir() {
+					parts = append(parts, p)
+				}
+			}
+		}
+	}
+	return strings.Join(parts, ":")
 }
 
 func nilSafe(s []string) []string {

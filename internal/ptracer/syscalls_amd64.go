@@ -37,7 +37,14 @@ const (
 	sysVfork      = 58
 	sysExit       = 60
 	sysExitGroup  = 231
-	atFDCWD       = -100
+
+	// Detection-only. We can't intercept io_uring writes (the ring buffer
+	// bypasses per-op syscalls), but we can notice when a tracee opens one
+	// and warn the manifest is incomplete for that process.
+	sysIoUringSetup = 425
+	sysIoUringEnter = 426
+
+	atFDCWD = -100
 )
 
 // argAt returns the n-th syscall arg from a PtraceRegs snapshot captured at
