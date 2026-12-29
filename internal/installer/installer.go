@@ -10,7 +10,10 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/ferret/ferret/internal/manifest"
@@ -138,12 +141,47 @@ func Install(opts Options) error {
 		shell = "bash"
 	}
 
+	// Sudo policy: if the script contains sudo/doas/pkexec, a non-root ferret
+	// can't follow the setuid escalation (kernel refuses PTRACE across setuid
+	// boundaries), so half the install would be untracked. Refuse up front
+	// and tell the user to re-run as root. If ferret itself is root, in-script
+	// sudo is a no-op and the tracer sees everything.
+	if usesSudo, hit := scriptUsesSudo(scriptPath); usesSudo && os.Geteuid() != 0 {
+		os.RemoveAll(pkgDir)
+		return fmt.Errorf("install: this script invokes %s on its own, which would escape the tracer;\n"+
+			"  re-run as:  sudo ferret install %s %s\n"+
+			"  (ferret running as root follows all children and keeps your HOME intact)",
+			hit, opts.Name, func() string {
+				if opts.URL != "" {
+					return opts.URL
+				}
+				return "--from " + opts.File
+			}())
+	}
+
+	// If we're root via sudo, resolve the invoking user's HOME so the install
+	// writes to the right place (not /root). ferret's own data dir (FERRET_HOME)
+	// is untouched — manifest lives wherever FERRET_HOME points.
+	installerHome := os.Getenv("HOME")
+	childEnv := os.Environ()
+	if os.Geteuid() == 0 {
+		if sudoUser := os.Getenv("SUDO_USER"); sudoUser != "" && sudoUser != "root" {
+			if u, err := user.Lookup(sudoUser); err == nil {
+				installerHome = u.HomeDir
+				childEnv = replaceEnv(childEnv, "HOME", installerHome)
+				childEnv = replaceEnv(childEnv, "USER", sudoUser)
+				childEnv = replaceEnv(childEnv, "LOGNAME", sudoUser)
+				fmt.Fprintf(opts.Stdout, "ferret: root mode — install HOME=%s (user: %s)\n", installerHome, sudoUser)
+			}
+		}
+	}
+
 	logPath := filepath.Join(pkgDir, "install.log")
 	backupDir := manifest.BackupDir(opts.Name)
 
 	// Pre-scan shell-rc dotfiles before the install touches them. This gives
 	// us a race-free pre-image for the paths installers most often rewrite.
-	prescanMap, err := prescan.Run(os.Getenv("HOME"), backupDir)
+	prescanMap, err := prescan.Run(installerHome, backupDir)
 	if err != nil {
 		fmt.Fprintf(opts.Stderr, "ferret: prescan warning: %v (continuing)\n", err)
 	}
@@ -161,6 +199,7 @@ func Install(opts Options) error {
 		Stdout:  opts.Stdout,
 		Stderr:  opts.Stderr,
 		LogPath: logPath,
+		Env:     childEnv,
 		Prescan: trackerPrescan,
 	}, backupDir)
 	if err != nil {
@@ -249,6 +288,44 @@ func review(scriptPath string, w io.Writer) error {
 	cmd.Stderr = os.Stderr
 	cmd.Stdin = os.Stdin
 	return cmd.Run()
+}
+
+// sudoRE matches an invocation of a privilege-escalation tool at a word
+// boundary. It will fire on genuine calls (`sudo foo`) and on false
+// positives (strings, comments) — the latter is fine, the user can edit
+// the script if ferret misreads it.
+var sudoRE = regexp.MustCompile(`\b(sudo|doas|pkexec)\b`)
+
+// scriptUsesSudo reads scriptPath and returns (true, "sudo"|"doas"|"pkexec")
+// if any of those tokens appear outside a leading-#-comment line. Returns
+// false on any read error — ferret will just proceed without the sudo gate.
+func scriptUsesSudo(scriptPath string) (bool, string) {
+	b, err := os.ReadFile(scriptPath)
+	if err != nil {
+		return false, ""
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		trim := strings.TrimLeft(line, " \t")
+		if strings.HasPrefix(trim, "#") {
+			continue
+		}
+		if m := sudoRE.FindString(trim); m != "" {
+			return true, m
+		}
+	}
+	return false, ""
+}
+
+// replaceEnv sets key=value in env, replacing any existing entry.
+func replaceEnv(env []string, key, value string) []string {
+	prefix := key + "="
+	out := env[:0:len(env)]
+	for _, e := range env {
+		if !strings.HasPrefix(e, prefix) {
+			out = append(out, e)
+		}
+	}
+	return append(out, prefix+value)
 }
 
 func confirm(r io.Reader, w io.Writer, prompt string) bool {

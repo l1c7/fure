@@ -160,6 +160,50 @@ exit 1
 	}
 }
 
+func TestScriptUsesSudo(t *testing.T) {
+	cases := map[string]bool{
+		"echo hi\nsudo apt install foo\n":             true,
+		"#!/bin/bash\nsudo -u user cmd\n":             true,
+		"# sudo is needed but we don't use it here":   false,
+		`echo "please use sudo on install"` + "\n":    true, // false positive: acceptable
+		"doas pkg_add bar\n":                          true,
+		"pkexec rm /etc/foo\n":                        true,
+		"echo sudoers\n":                              false, // word boundary
+		"":                                            false,
+	}
+	for body, want := range cases {
+		dir := t.TempDir()
+		p := filepath.Join(dir, "s.sh")
+		os.WriteFile(p, []byte(body), 0o644)
+		got, _ := scriptUsesSudo(p)
+		if got != want {
+			t.Errorf("scriptUsesSudo(%q) = %v, want %v", body, got, want)
+		}
+	}
+}
+
+func TestInstallRefusesSudoAsNonRoot(t *testing.T) {
+	skipWithoutStrace(t)
+	if os.Geteuid() == 0 {
+		t.Skip("test asserts non-root behavior; running as root")
+	}
+	root := setupSandbox(t)
+	script := filepath.Join(root, "install.sh")
+	os.WriteFile(script, []byte("#!/bin/bash\nsudo echo hi\n"), 0o755)
+
+	var out, errBuf bytes.Buffer
+	err := Install(Options{
+		Name: "demo", File: script, Yes: true, Shell: "bash",
+		Stdout: &out, Stderr: &errBuf, Stdin: strings.NewReader(""),
+	})
+	if err == nil {
+		t.Fatal("install should refuse a sudo script as non-root")
+	}
+	if !strings.Contains(err.Error(), "sudo") {
+		t.Fatalf("error should mention sudo: %v", err)
+	}
+}
+
 func TestReinstallRequiresForce(t *testing.T) {
 	skipWithoutStrace(t)
 	root := setupSandbox(t)

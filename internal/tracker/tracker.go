@@ -45,6 +45,7 @@ func runPtrace(opts Options, backupDir string) (*Result, error) {
 		Stdout:  opts.Stdout,
 		Stderr:  opts.Stderr,
 		LogPath: opts.LogPath,
+		Env:     opts.Env,
 		Prescan: ppre,
 	}, backupDir)
 	if err != nil {
@@ -73,6 +74,10 @@ type Options struct {
 	Stdout  io.Writer
 	Stderr  io.Writer
 	LogPath string
+	// Env, if non-nil, overrides the child's environment. Used by the
+	// installer to pin HOME to the invoking user's home when ferret is
+	// running via sudo.
+	Env []string
 
 	// Prescan maps absolute paths to their pre-install state (captured by
 	// package prescan). Entries cover the "likely-modified" config files
@@ -138,6 +143,9 @@ func Run(opts Options, backupDir string) (*Result, error) {
 	cmd.Stdout = opts.Stdout
 	cmd.Stderr = opts.Stderr
 	cmd.Dir = opts.WorkDir
+	if len(opts.Env) > 0 {
+		cmd.Env = opts.Env
+	}
 	cmd.ExtraFiles = []*os.File{straceW}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 

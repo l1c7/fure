@@ -40,6 +40,7 @@ type Options struct {
 	Stdout  io.Writer
 	Stderr  io.Writer
 	LogPath string
+	Env     []string // if non-nil, replaces the child's environment
 
 	Prescan map[string]*PrescanEntry
 }
@@ -119,6 +120,9 @@ func Run(opts Options, backupDir string) (*Result, error) {
 	cmd.Stdout = opts.Stdout
 	cmd.Stderr = opts.Stderr
 	cmd.Dir = opts.WorkDir
+	if len(opts.Env) > 0 {
+		cmd.Env = opts.Env
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Ptrace: true, Setpgid: true}
 
 	if err := cmd.Start(); err != nil {
