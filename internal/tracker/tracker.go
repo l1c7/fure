@@ -1,0 +1,336 @@
+// Package tracker runs a command under `strace -f` and turns the resulting
+// stream of filesystem syscalls into a per-path classification of CREATED /
+// MODIFIED / DELETED, with pre-image backups where possible.
+//
+// Pre-image accuracy caveat (documented, not a bug): strace reports a syscall
+// line after the syscall has returned, so for openat() with O_TRUNC or a
+// create-over-existing the truncation has already happened by the time our
+// snapshot runs. For the common append case (O_APPEND without O_TRUNC) and
+// for later-write syscalls (write/pwrite), the pre-image we capture is
+// correct, because the data write happens after the open line.
+package tracker
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"syscall"
+
+	"github.com/ferret/ferret/internal/manifest"
+	"github.com/ferret/ferret/internal/parser"
+	"github.com/ferret/ferret/internal/paths"
+	"github.com/ferret/ferret/internal/util"
+)
+
+type touched struct {
+	preExists bool
+	preSHA    string
+	preStat   *util.StatInfo
+	backup    string // relative name inside backupDir, if copied
+
+	firstOp parser.Op // the first event we saw for this path; drives classification
+}
+
+type Options struct {
+	Command []string
+	WorkDir string
+	Stdout  io.Writer
+	Stderr  io.Writer
+	LogPath string
+}
+
+type Result struct {
+	Files     []manifest.File
+	BackupDir string
+	// ExitErr is non-nil when the traced install command exited non-zero.
+	// Tracker still returns the files it observed; installer decides what
+	// to do with a partial install.
+	ExitErr error
+}
+
+func Run(opts Options, backupDir string) (*Result, error) {
+	if _, err := exec.LookPath("strace"); err != nil {
+		return nil, errors.New("strace not found in PATH; install it (e.g. `apt install strace`)")
+	}
+	if len(opts.Command) == 0 {
+		return nil, errors.New("tracker: empty command")
+	}
+	if err := os.MkdirAll(backupDir, 0o755); err != nil {
+		return nil, err
+	}
+
+	straceR, straceW, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+
+	// ExtraFiles[0] lands at fd 3 in the child; strace -o /dev/fd/3 writes there.
+	args := []string{
+		"-f", "-qq", "-y",
+		"-s", "4096",
+		"-e", "trace=%file,%process,fchdir",
+		"-o", "/dev/fd/3",
+		"--",
+	}
+	args = append(args, opts.Command...)
+
+	cmd := exec.Command("strace", args...)
+	cmd.Stdout = opts.Stdout
+	cmd.Stderr = opts.Stderr
+	cmd.Dir = opts.WorkDir
+	cmd.ExtraFiles = []*os.File{straceW}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	initialCWD := opts.WorkDir
+	if initialCWD == "" {
+		initialCWD, _ = os.Getwd()
+	}
+
+	if err := cmd.Start(); err != nil {
+		straceR.Close()
+		straceW.Close()
+		return nil, err
+	}
+	straceW.Close()
+
+	var logW io.Writer = io.Discard
+	if opts.LogPath != "" {
+		f, err := os.Create(opts.LogPath)
+		if err == nil {
+			defer f.Close()
+			logW = f
+		}
+	}
+
+	p := parser.New(initialCWD)
+	byPath := map[string]*touched{}
+	usedBackupNames := map[string]int{}
+	var scratch []parser.Event
+
+	snapshot := func(path string, t *touched) {
+		if t.preExists {
+			return
+		}
+		st, err := util.Stat(path)
+		if err != nil {
+			return
+		}
+		t.preExists = true
+		t.preStat = st
+		if st.IsDir || st.IsLink {
+			return
+		}
+		h, _ := util.SHA256File(path)
+		if h != "" {
+			t.preSHA = h
+		}
+		// Copy pre-image to backup dir. Best-effort; a copy failure is not fatal.
+		name := uniqueBackupName(path, usedBackupNames)
+		dst := filepath.Join(backupDir, name)
+		if err := CopyFile(path, dst); err == nil {
+			t.backup = name
+		}
+	}
+
+	scanner := bufio.NewScanner(straceR)
+	scanner.Buffer(make([]byte, 1<<16), 1<<22)
+	for scanner.Scan() {
+		line := scanner.Text()
+		fmt.Fprintln(logW, line)
+		scratch = p.Feed(line, scratch[:0])
+		for _, ev := range scratch {
+			if paths.IsBlacklisted(ev.Path) {
+				continue
+			}
+			t, ok := byPath[ev.Path]
+			if !ok {
+				t = &touched{firstOp: ev.Op}
+				byPath[ev.Path] = t
+				snapshot(ev.Path, t)
+			}
+		}
+	}
+
+	waitErr := cmd.Wait()
+	straceR.Close()
+
+	if scanErr := scanner.Err(); scanErr != nil {
+		return nil, fmt.Errorf("read strace output: %w", scanErr)
+	}
+	if waitErr != nil {
+		fmt.Fprintf(opts.Stderr, "ferret: install command exited with error: %v\n", waitErr)
+	}
+
+	result := &Result{BackupDir: backupDir, ExitErr: waitErr}
+	allPaths := make([]string, 0, len(byPath))
+	for k := range byPath {
+		allPaths = append(allPaths, k)
+	}
+	sort.Strings(allPaths)
+
+	for _, path := range allPaths {
+		t := byPath[path]
+		postExists := util.Exists(path)
+		op, keep := classify(t, postExists)
+		if !keep {
+			continue
+		}
+
+		f := manifest.File{Path: path, Op: op}
+		if st, err := util.Stat(path); err == nil {
+			f.Mode = fmt.Sprintf("0%o", uint32(st.Mode))
+			f.IsDir = st.IsDir
+			f.IsLink = st.IsLink
+		} else if op == manifest.Deleted && t.preStat != nil {
+			f.Mode = fmt.Sprintf("0%o", uint32(t.preStat.Mode))
+			f.IsDir = t.preStat.IsDir
+			f.IsLink = t.preStat.IsLink
+		}
+
+		switch op {
+		case manifest.Created:
+			if !f.IsDir && !f.IsLink {
+				if h, _ := util.SHA256File(path); h != "" {
+					f.SHA256 = h
+				}
+			} else if f.IsLink {
+				if h, _ := util.SHA256File(path); h != "" {
+					f.SHA256 = h
+				}
+			}
+		case manifest.Modified:
+			f.PreSHA256 = t.preSHA
+			if h, _ := util.SHA256File(path); h != "" {
+				f.PostSHA256 = h
+			}
+			if f.PreSHA256 != "" && f.PreSHA256 == f.PostSHA256 {
+				// The snapshot copy raced with the install and captured the
+				// post-write content. The backup file on disk is not the real
+				// pre-image; make that explicit and remove the useless copy.
+				f.BackupUnreliable = true
+				if t.backup != "" {
+					os.Remove(filepath.Join(backupDir, t.backup))
+				}
+			} else {
+				f.Backup = t.backup
+			}
+		case manifest.Deleted:
+			f.PreSHA256 = t.preSHA
+			f.Backup = t.backup
+		}
+
+		result.Files = append(result.Files, f)
+	}
+
+	return result, nil
+}
+
+// classify decides CREATED / MODIFIED / DELETED based on the first syscall
+// seen for a path. Returns keep=false when the touch should not be tracked
+// (e.g. a pre-existing directory we merely wrote into).
+//
+// Rules:
+//   First op is a creation-like op (truncating open, mkdir, link/symlink,
+//   rename-dst, creat): the install owns this path. CREATED if it exists at
+//   the end, DELETED if the install later removed it.
+//
+//   First op is create-or-append (openat O_CREAT without O_TRUNC): depends
+//   on whether the file existed with content before — approximated by the
+//   pre-image hash being non-empty. If it looked empty at snapshot time we
+//   treat it as CREATED (safe: an empty file is cheap to recreate from a
+//   backup if wrong).
+//
+//   First op is a modify-only op (write, truncate, chmod): MODIFIED, so
+//   long as something actually changed.
+//
+//   First op is unlink / rename-src on a path we saw existing: DELETED.
+func classify(t *touched, postExists bool) (manifest.FileOp, bool) {
+	// Transient files (created and removed during install) -> skip.
+	switch t.firstOp {
+	case parser.OpCreateTrunc, parser.OpCreate, parser.OpMkdir,
+		parser.OpLinkDst, parser.OpRenameDst:
+		if postExists {
+			return manifest.Created, true
+		}
+		return manifest.Deleted, false // transient; don't record
+	case parser.OpCreateAppend:
+		// If the file had real content when we snapshotted, call it modified.
+		if t.preExists && t.preSHA != "" && t.preSHA != sha256Empty {
+			if !postExists {
+				return manifest.Deleted, true
+			}
+			return manifest.Modified, true
+		}
+		if postExists {
+			return manifest.Created, true
+		}
+		return manifest.Deleted, false
+	case parser.OpWrite, parser.OpTrunc, parser.OpChmod:
+		if !postExists {
+			return manifest.Deleted, true
+		}
+		return manifest.Modified, true
+	case parser.OpUnlink, parser.OpRenameSrc:
+		if postExists {
+			// Something else wrote the path after unlink; treat as MODIFIED.
+			return manifest.Modified, true
+		}
+		if !t.preExists {
+			return "", false
+		}
+		return manifest.Deleted, true
+	}
+	return "", false
+}
+
+// sha256 of empty bytes: files that look empty at snapshot time should not be
+// treated as "had meaningful content before the install."
+const sha256Empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+func uniqueBackupName(path string, used map[string]int) string {
+	base := strings.ReplaceAll(strings.TrimPrefix(path, "/"), "/", "_")
+	if base == "" {
+		base = "root"
+	}
+	n := used[base]
+	used[base] = n + 1
+	if n == 0 {
+		return base
+	}
+	return fmt.Sprintf("%s.%d", base, n)
+}
+
+// CopyFile copies src to dst preserving mode. Used by the installer path to
+// snapshot pre-images, and by the uninstaller to restore them.
+func CopyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	st, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	tmp := dst + ".tmp"
+	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, st.Mode().Perm())
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, dst)
+}

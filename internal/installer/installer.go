@@ -1,0 +1,247 @@
+// Package installer fetches an install script, runs it under the tracker,
+// and writes the resulting manifest.
+package installer
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"time"
+
+	"github.com/ferret/ferret/internal/manifest"
+	"github.com/ferret/ferret/internal/paths"
+	"github.com/ferret/ferret/internal/tracker"
+	"github.com/ferret/ferret/internal/uninstaller"
+	"github.com/ferret/ferret/internal/util"
+	"github.com/ferret/ferret/internal/vt"
+)
+
+type Options struct {
+	Name     string
+	URL      string // either URL or File must be set
+	File     string
+	Review   bool // page the script and confirm
+	Yes      bool // skip confirmation
+	Force    bool // if package exists, uninstall it first
+	NoVT     bool // skip VirusTotal check even if an API key is set
+	Shell    string
+	ExtraEnv []string
+	Stdout   io.Writer
+	Stderr   io.Writer
+	Stdin    io.Reader
+}
+
+func Install(opts Options) error {
+	if opts.Name == "" {
+		return errors.New("install: name is required")
+	}
+	if opts.URL == "" && opts.File == "" {
+		return errors.New("install: provide a URL or --from file")
+	}
+	if opts.URL != "" && opts.File != "" {
+		return errors.New("install: pass only one of URL or --from")
+	}
+	if manifest.Exists(opts.Name) {
+		if !opts.Force {
+			return fmt.Errorf("install: package %q already exists; pass --force to reinstall", opts.Name)
+		}
+		fmt.Fprintf(opts.Stdout, "ferret: %q exists — uninstalling before reinstall\n", opts.Name)
+		if _, err := uninstaller.Uninstall(uninstaller.Options{
+			Name:   opts.Name,
+			Force:  true, // ignore drift during a reinstall
+			Stdout: opts.Stdout,
+			Stderr: opts.Stderr,
+		}); err != nil {
+			return fmt.Errorf("pre-reinstall uninstall: %w", err)
+		}
+	}
+	if err := paths.EnsureLayout(); err != nil {
+		return err
+	}
+
+	pkgDir := paths.PackageDir(opts.Name)
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		return err
+	}
+
+	scriptPath := filepath.Join(pkgDir, "install.sh")
+
+	if opts.URL != "" {
+		if err := fetch(opts.URL, scriptPath); err != nil {
+			os.RemoveAll(pkgDir)
+			return fmt.Errorf("fetch %s: %w", opts.URL, err)
+		}
+	} else {
+		if err := copyFileLocal(opts.File, scriptPath); err != nil {
+			os.RemoveAll(pkgDir)
+			return fmt.Errorf("copy %s: %w", opts.File, err)
+		}
+	}
+
+	// Hash the fetched script and show it to the user — gives them a real
+	// identifier to paste into VT or compare against upstream.
+	scriptHash, _ := util.SHA256File(scriptPath)
+	if scriptHash != "" {
+		fmt.Fprintf(opts.Stdout, "ferret: script sha256 = %s\n", scriptHash)
+	}
+
+	// VirusTotal lookup (opt-in via FERRET_VT_API_KEY). Blocks the install
+	// only when verdict is malicious/suspicious AND user declines.
+	if !opts.NoVT && scriptHash != "" {
+		apiKey := os.Getenv("FERRET_VT_API_KEY")
+		if apiKey != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			vtRes, _ := vt.Check(ctx, apiKey, scriptHash)
+			cancel()
+			if vtRes != nil {
+				fmt.Fprintln(opts.Stdout, vtRes.Format())
+				if vtRes.IsBlocker() && !opts.Yes {
+					if !confirm(opts.Stdin, opts.Stdout, "VirusTotal flagged this file — run it anyway?") {
+						os.RemoveAll(pkgDir)
+						return errors.New("aborted by user after VT warning")
+					}
+				}
+			}
+		}
+	}
+
+	if opts.Review {
+		if err := review(scriptPath, opts.Stdout); err != nil {
+			os.RemoveAll(pkgDir)
+			return err
+		}
+		if !opts.Yes {
+			if !confirm(opts.Stdin, opts.Stdout, "Run this install script?") {
+				os.RemoveAll(pkgDir)
+				return errors.New("aborted")
+			}
+		}
+	} else if !opts.Yes {
+		fmt.Fprintf(opts.Stdout, "ferret: about to run %s under tracking.\n", scriptPath)
+		if !confirm(opts.Stdin, opts.Stdout, "Proceed?") {
+			os.RemoveAll(pkgDir)
+			return errors.New("aborted")
+		}
+	}
+
+	shell := opts.Shell
+	if shell == "" {
+		shell = "bash"
+	}
+
+	logPath := filepath.Join(pkgDir, "install.log")
+	backupDir := manifest.BackupDir(opts.Name)
+
+	fmt.Fprintf(opts.Stdout, "ferret: running %s %s (tracking enabled)\n", shell, scriptPath)
+	res, err := tracker.Run(tracker.Options{
+		Command: []string{shell, scriptPath},
+		Stdout:  opts.Stdout,
+		Stderr:  opts.Stderr,
+		LogPath: logPath,
+	}, backupDir)
+	if err != nil {
+		return fmt.Errorf("tracker: %w", err)
+	}
+
+	m := &manifest.Manifest{
+		Name:          opts.Name,
+		Source:        opts.URL,
+		InstalledAt:   time.Now().UTC(),
+		InstallFailed: res.ExitErr != nil,
+		Files:         res.Files,
+	}
+	if err := m.Write(); err != nil {
+		return fmt.Errorf("write manifest: %w", err)
+	}
+
+	idx, err := manifest.LoadIndex()
+	if err != nil {
+		return err
+	}
+	idx.Upsert(m)
+	if err := idx.Save(); err != nil {
+		return err
+	}
+
+	status := "installed"
+	if m.InstallFailed {
+		status = "installed (with errors — install script exited non-zero)"
+	}
+	fmt.Fprintf(opts.Stdout, "ferret: %s %q — %d tracked files\n", status, opts.Name, len(m.Files))
+	if m.InstallFailed {
+		fmt.Fprintln(opts.Stdout, "the manifest records what was observed so you can still uninstall; re-run with --force after fixing the cause")
+	}
+	return nil
+}
+
+func fetch(url, dst string) error {
+	resp, err := http.Get(url)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("http %s", resp.Status)
+	}
+	f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o755)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = io.Copy(f, resp.Body)
+	return err
+}
+
+func copyFileLocal(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o755)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	_, err = io.Copy(out, in)
+	return err
+}
+
+func review(scriptPath string, w io.Writer) error {
+	pager := os.Getenv("PAGER")
+	if pager == "" {
+		pager = "less"
+	}
+	if _, err := exec.LookPath(pager); err != nil {
+		b, err := os.ReadFile(scriptPath)
+		if err != nil {
+			return err
+		}
+		w.Write(b)
+		return nil
+	}
+	cmd := exec.Command(pager, scriptPath)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	cmd.Stdin = os.Stdin
+	return cmd.Run()
+}
+
+func confirm(r io.Reader, w io.Writer, prompt string) bool {
+	if r == nil {
+		r = os.Stdin
+	}
+	fmt.Fprintf(w, "%s [y/N]: ", prompt)
+	buf := make([]byte, 8)
+	n, err := r.Read(buf)
+	if err != nil || n == 0 {
+		return false
+	}
+	c := buf[0]
+	return c == 'y' || c == 'Y'
+}
