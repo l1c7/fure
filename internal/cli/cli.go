@@ -2,9 +2,12 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,14 +27,21 @@ Usage:
   fure install <name> <url>        fetch + run under tracking
   fure install <name> --from FILE  run a local script instead
   fure list                        installed packages
+  fure show <name>                 detailed info for one package
   fure files <name>                files owned by a package
   fure which <path>                which package owns this path?
   fure verify <name>               hash-check against the manifest
   fure diff <name>                 show drift and missing files
+  fure history [<name>]            chronological log of installs/uninstalls
+  fure upgrade <name>              re-fetch the source URL and reinstall if changed
+      --yes                          don't prompt when source has changed
   fure uninstall <name>            remove CREATED files
       --restore-modified             also revert MODIFIED / resurrect DELETED
       --force                        proceed even if drift is detected
       --dry-run                      print the plan without touching anything
+  fure clean                       prune pre-image backups older than --older-than
+      --older-than DUR               e.g. 720h (30d); default: report only
+      --yes                          delete without confirming
   fure gc                          remove orphaned package dirs with no index entry
       --yes                          delete without confirming
 
@@ -72,6 +82,14 @@ func Run(args []string) error {
 		return cmdUninstall(args[1:])
 	case "which":
 		return cmdWhich(args[1:])
+	case "show":
+		return cmdShow(args[1:])
+	case "history":
+		return cmdHistory(args[1:])
+	case "upgrade":
+		return cmdUpgrade(args[1:])
+	case "clean":
+		return cmdClean(args[1:])
 	case "gc":
 		return cmdGC(args[1:])
 	default:
@@ -283,6 +301,307 @@ func cmdWhich(args []string) error {
 	return w.Flush()
 }
 
+// cmdShow prints a detailed summary for one package: source, timestamps,
+// script sha256, file breakdown by op, total bytes, backup dir size.
+func cmdShow(args []string) error {
+	if len(args) == 0 {
+		return errors.New("show: missing <name>")
+	}
+	m, err := manifest.Load(args[0])
+	if err != nil {
+		return err
+	}
+	var created, modified, deleted, backups int
+	var totalBytes int64
+	for _, f := range m.Files {
+		switch f.Op {
+		case manifest.Created:
+			created++
+		case manifest.Modified:
+			modified++
+		case manifest.Deleted:
+			deleted++
+		}
+		if f.Backup != "" {
+			backups++
+		}
+		if st, err := os.Lstat(f.Path); err == nil && st.Mode().IsRegular() {
+			totalBytes += st.Size()
+		}
+	}
+	backupDir := manifest.BackupDir(m.Name)
+	var backupBytes int64
+	filepath.Walk(backupDir, func(_ string, info os.FileInfo, err error) error {
+		if err == nil && info.Mode().IsRegular() {
+			backupBytes += info.Size()
+		}
+		return nil
+	})
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintf(w, "name\t%s\n", m.Name)
+	src := m.Source
+	if src == "" {
+		src = "(local --from)"
+	}
+	fmt.Fprintf(w, "source\t%s\n", src)
+	fmt.Fprintf(w, "installed\t%s\n", m.InstalledAt.Format(time.RFC3339))
+	if m.ScriptSHA256 != "" {
+		fmt.Fprintf(w, "script sha256\t%s\n", m.ScriptSHA256)
+	}
+	status := "ok"
+	if m.InstallFailed {
+		status = "install_failed"
+	}
+	fmt.Fprintf(w, "status\t%s\n", status)
+	fmt.Fprintf(w, "files\t%d created / %d modified / %d deleted\n", created, modified, deleted)
+	fmt.Fprintf(w, "live bytes\t%s\n", humanBytes(totalBytes))
+	fmt.Fprintf(w, "backups\t%d entries, %s on disk\n", backups, humanBytes(backupBytes))
+	return w.Flush()
+}
+
+func humanBytes(n int64) string {
+	const k = 1024
+	switch {
+	case n < k:
+		return fmt.Sprintf("%d B", n)
+	case n < k*k:
+		return fmt.Sprintf("%.1f KiB", float64(n)/k)
+	case n < k*k*k:
+		return fmt.Sprintf("%.1f MiB", float64(n)/(k*k))
+	default:
+		return fmt.Sprintf("%.1f GiB", float64(n)/(k*k*k))
+	}
+}
+
+// cmdHistory prints the state-change journal, newest first. With a name
+// argument it filters to entries about that package.
+func cmdHistory(args []string) error {
+	var filter string
+	if len(args) > 0 {
+		filter = args[0]
+	}
+	j, err := manifest.LoadJournal()
+	if err != nil {
+		return err
+	}
+	if len(j) == 0 {
+		fmt.Println("no history yet")
+		return nil
+	}
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "TIME\tACTION\tPACKAGE\tDETAIL")
+	for i := len(j) - 1; i >= 0; i-- {
+		e := j[i]
+		if filter != "" && e.Package != filter {
+			continue
+		}
+		detail := ""
+		switch {
+		case e.Action == "install" || e.Action == "install_failed":
+			detail = fmt.Sprintf("%d files, source=%s", e.Files, abbrev(e.Source, 40))
+		case e.Action == "upgrade":
+			detail = e.Note
+		case e.Action == "uninstall":
+			detail = fmt.Sprintf("%d files removed", e.Files)
+		case e.Action == "clean":
+			detail = e.Note
+		case e.Action == "gc":
+			detail = e.Note
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n",
+			e.Time.Format(time.RFC3339), e.Action, e.Package, detail)
+	}
+	return w.Flush()
+}
+
+func abbrev(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n-1] + "…"
+}
+
+// cmdUpgrade re-fetches the stored source URL for <name>, hashes it, and
+// compares to the installed ScriptSHA256. If the hash matches, no-op.
+// Otherwise prompts (or honors --yes) and does a --force reinstall.
+func cmdUpgrade(args []string) error {
+	positionals, flags := splitPositionalFlags(args, nil)
+	fs := flag.NewFlagSet("upgrade", flag.ContinueOnError)
+	yes := fs.Bool("yes", false, "don't prompt when source has changed")
+	if err := fs.Parse(flags); err != nil {
+		return err
+	}
+	if len(positionals) == 0 {
+		return errors.New("upgrade: missing <name>")
+	}
+	name := positionals[0]
+	m, err := manifest.Load(name)
+	if err != nil {
+		return err
+	}
+	if m.Source == "" {
+		return fmt.Errorf("upgrade: %q was installed from a local file (--from); no URL to re-fetch", name)
+	}
+	fmt.Printf("fure: fetching %s\n", m.Source)
+	tmp, err := os.CreateTemp("", "fure-upgrade-*.sh")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	tmp.Close()
+	defer os.Remove(tmpPath)
+	if err := fetchForUpgrade(m.Source, tmpPath); err != nil {
+		return fmt.Errorf("upgrade: fetch: %w", err)
+	}
+	newHash, _ := util.SHA256File(tmpPath)
+	if newHash != "" && newHash == m.ScriptSHA256 {
+		fmt.Printf("fure: %q already up to date (script sha256 matches)\n", name)
+		return nil
+	}
+	fmt.Printf("fure: source changed\n  old: %s\n  new: %s\n", m.ScriptSHA256, newHash)
+	if !*yes {
+		fmt.Print("reinstall with the new script? [y/N] ")
+		var ans string
+		fmt.Scanln(&ans)
+		if !strings.EqualFold(strings.TrimSpace(ans), "y") {
+			fmt.Println("aborted")
+			return nil
+		}
+	}
+	_ = manifest.AppendJournal(manifest.JournalEntry{
+		Time: time.Now().UTC(), Action: "upgrade", Package: name,
+		Source: m.Source, Script: newHash,
+		Note: fmt.Sprintf("script changed %s → %s", abbrev(m.ScriptSHA256, 12), abbrev(newHash, 12)),
+	})
+	return installer.Install(installer.Options{
+		Name:   name,
+		URL:    m.Source,
+		Yes:    true,
+		Force:  true,
+		Stdout: os.Stdout, Stderr: os.Stderr, Stdin: os.Stdin,
+	})
+}
+
+// fetchForUpgrade is a local copy of installer.fetch; kept here so the cli
+// doesn't need to export it. Uses the same 60s context deadline.
+func fetchForUpgrade(url, dst string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("http %s", resp.Status)
+	}
+	f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = io.Copy(f, resp.Body)
+	return err
+}
+
+// cmdClean walks every package's backup dir and reports files older than
+// --older-than. With --yes, deletes them and clears the Backup field on
+// the matching manifest entries (so restore knows the pre-image is gone).
+func cmdClean(args []string) error {
+	fs := flag.NewFlagSet("clean", flag.ContinueOnError)
+	olderThan := fs.Duration("older-than", 0, "only prune backups older than this (e.g. 720h)")
+	yes := fs.Bool("yes", false, "delete; without this we only report")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	idx, err := manifest.LoadIndex()
+	if err != nil {
+		return err
+	}
+	cutoff := time.Time{}
+	if *olderThan > 0 {
+		cutoff = time.Now().Add(-*olderThan)
+	}
+	type candidate struct {
+		pkg, backup, path string
+		age               time.Duration
+		size              int64
+	}
+	var cands []candidate
+	var totalBytes int64
+	for name := range idx.Packages {
+		m, err := manifest.Load(name)
+		if err != nil {
+			continue
+		}
+		for _, f := range m.Files {
+			if f.Backup == "" {
+				continue
+			}
+			bp := filepath.Join(manifest.BackupDir(name), f.Backup)
+			st, err := os.Stat(bp)
+			if err != nil {
+				continue
+			}
+			if !cutoff.IsZero() && st.ModTime().After(cutoff) {
+				continue
+			}
+			cands = append(cands, candidate{
+				pkg: name, backup: f.Backup, path: bp,
+				age: time.Since(st.ModTime()), size: st.Size(),
+			})
+			totalBytes += st.Size()
+		}
+	}
+	if len(cands) == 0 {
+		fmt.Println("no backups to prune")
+		return nil
+	}
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "PACKAGE\tAGE\tSIZE\tBACKUP")
+	for _, c := range cands {
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n",
+			c.pkg, c.age.Round(time.Hour), humanBytes(c.size), c.backup)
+	}
+	w.Flush()
+	fmt.Printf("total: %d backups, %s\n", len(cands), humanBytes(totalBytes))
+	if !*yes {
+		fmt.Println("(dry run — pass --yes to actually delete)")
+		return nil
+	}
+	// Group by package so we only rewrite each manifest once.
+	byPkg := map[string]map[string]bool{}
+	for _, c := range cands {
+		if byPkg[c.pkg] == nil {
+			byPkg[c.pkg] = map[string]bool{}
+		}
+		byPkg[c.pkg][c.backup] = true
+		_ = os.Remove(c.path)
+	}
+	for pkg, removed := range byPkg {
+		m, err := manifest.Load(pkg)
+		if err != nil {
+			continue
+		}
+		for i := range m.Files {
+			if removed[m.Files[i].Backup] {
+				m.Files[i].Backup = ""
+			}
+		}
+		_ = m.Write()
+	}
+	_ = manifest.AppendJournal(manifest.JournalEntry{
+		Time: time.Now().UTC(), Action: "clean",
+		Note: fmt.Sprintf("pruned %d backups (%s)", len(cands), humanBytes(totalBytes)),
+	})
+	fmt.Printf("fure: cleaned %d backups (%s)\n", len(cands), humanBytes(totalBytes))
+	return nil
+}
+
 // cmdGC removes package dirs under $FURE_HOME/packages/ that have no
 // entry in index.json. These orphans are the residue of SIGKILLed or
 // externally-killed installs that bypassed our defer cleanup.
@@ -338,7 +657,12 @@ func cmdGC(args []string) error {
 			errs++
 		}
 	}
-	fmt.Printf("gc: removed %d / %d orphans\n", len(orphans)-errs, len(orphans))
+	removed := len(orphans) - errs
+	_ = manifest.AppendJournal(manifest.JournalEntry{
+		Time: time.Now().UTC(), Action: "gc",
+		Note: fmt.Sprintf("removed %d / %d orphans", removed, len(orphans)),
+	})
+	fmt.Printf("gc: removed %d / %d orphans\n", removed, len(orphans))
 	return nil
 }
 

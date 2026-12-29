@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/l1c7/fure/internal/manifest"
 	"github.com/l1c7/fure/internal/paths"
@@ -235,6 +236,10 @@ func Uninstall(opts Options) (*Report, error) {
 		_ = manifest.WithIndexLock(func(idx *manifest.Index) error {
 			idx.Remove(opts.Name)
 			return nil
+		})
+		_ = manifest.AppendJournal(manifest.JournalEntry{
+			Time: time.Now().UTC(), Action: "uninstall", Package: opts.Name,
+			Files: len(rep.DeletedFiles),
 		})
 	}
 

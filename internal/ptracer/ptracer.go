@@ -82,12 +82,18 @@ const (
 )
 
 type touched struct {
-	preExists  bool
-	preSHA     string
-	preStat    *util.StatInfo
-	backup     string
-	prescanned bool
-	firstOp    op
+	preExists bool
+	preSHA    string
+	preStat   *util.StatInfo
+	backup    string
+	// snapshotDone is true once snapshotIfNew has run for the path, whether
+	// or not the file existed. This stops a later syscall-entry on the
+	// same path from re-snapshotting *after* an earlier syscall created
+	// it — which would wrongly flip preExists to true and let the
+	// classifier call a brand-new file "Modified".
+	snapshotDone bool
+	prescanned   bool
+	firstOp      op
 }
 
 type tracee struct {
@@ -620,13 +626,14 @@ func snapshotIfNew(st *state, path string) {
 		return
 	}
 	t, ok := st.byPath[path]
-	if ok && (t.preExists || t.prescanned) {
+	if ok && (t.snapshotDone || t.prescanned) {
 		return
 	}
 	if !ok {
 		t = &touched{}
 		st.byPath[path] = t
 	}
+	t.snapshotDone = true
 	st2, err := util.Stat(path)
 	if err != nil {
 		return
@@ -741,6 +748,15 @@ func classifyOpen(flags uint64) op {
 func classify(t *touched, postExists bool) (manifest.FileOp, bool) {
 	switch t.firstOp {
 	case opCreateTrunc, opCreate, opMkdir, opLinkDst, opRenameDst:
+		// Truncating-open on an existing file is a Modify, not a Create;
+		// otherwise `echo x > ~/.zshrc` would be classified as CREATED
+		// and uninstall would delete the user's shell config.
+		if t.preExists && t.preSHA != "" {
+			if !postExists {
+				return manifest.Deleted, true
+			}
+			return manifest.Modified, true
+		}
 		if postExists {
 			return manifest.Created, true
 		}

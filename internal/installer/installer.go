@@ -228,6 +228,7 @@ func Install(opts Options) error {
 		Name:          opts.Name,
 		Source:        opts.URL,
 		InstalledAt:   time.Now().UTC(),
+		ScriptSHA256:  scriptHash,
 		InstallFailed: res.ExitErr != nil,
 		Files:         res.Files,
 	}
@@ -243,6 +244,15 @@ func Install(opts Options) error {
 	}); err != nil {
 		return err
 	}
+
+	action := "install"
+	if m.InstallFailed {
+		action = "install_failed"
+	}
+	_ = manifest.AppendJournal(manifest.JournalEntry{
+		Time: m.InstalledAt, Action: action, Package: m.Name,
+		Source: m.Source, Script: m.ScriptSHA256, Files: len(m.Files),
+	})
 
 	// If we're root via sudo, hand ownership of everything fure wrote
 	// back to the invoking user so they can `fure list` / inspect

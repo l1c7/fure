@@ -65,6 +65,11 @@ type touched struct {
 	preStat   *util.StatInfo
 	backup    string // relative name inside backupDir, if copied
 
+	// snapshotDone is set the first time snapshot() is attempted on a
+	// path, so we don't re-snapshot a file that showed up *during* the
+	// install and wrongly flip preExists to true.
+	snapshotDone bool
+
 	// prescanned marks paths whose pre-image was captured by the prescan
 	// pass before the install ran. For those, the in-flight snapshot
 	// function short-circuits and the backup is trusted (no race).
@@ -226,9 +231,10 @@ func Run(opts Options, backupDir string) (*Result, error) {
 
 	maxBackupBytes := maxBackupBytes()
 	snapshot := func(path string, t *touched) {
-		if t.prescanned || t.preExists {
+		if t.prescanned || t.snapshotDone {
 			return
 		}
+		t.snapshotDone = true
 		st, err := util.Stat(path)
 		if err != nil {
 			return
@@ -387,6 +393,15 @@ func classify(t *touched, postExists bool) (manifest.FileOp, bool) {
 	switch t.firstOp {
 	case parser.OpCreateTrunc, parser.OpCreate, parser.OpMkdir,
 		parser.OpLinkDst, parser.OpRenameDst:
+		// If the path existed before the install (e.g. `echo x > ~/.zshrc`
+		// truncates an existing file), we didn't create it — we modified
+		// it. Record pre-image so uninstall --restore-modified works.
+		if t.preExists && t.preSHA != "" {
+			if !postExists {
+				return manifest.Deleted, true
+			}
+			return manifest.Modified, true
+		}
 		if postExists {
 			return manifest.Created, true
 		}

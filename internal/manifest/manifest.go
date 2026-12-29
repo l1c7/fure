@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"syscall"
 	"time"
 
@@ -44,14 +45,17 @@ type File struct {
 }
 
 type Manifest struct {
-	Name          string    `json:"name"`
-	Source        string    `json:"source,omitempty"`
-	InstalledAt   time.Time `json:"installed_at"`
+	Name        string    `json:"name"`
+	Source      string    `json:"source,omitempty"`
+	InstalledAt time.Time `json:"installed_at"`
+	// ScriptSHA256 is the hash of the install script at the time of install.
+	// `fure upgrade` re-fetches the Source and compares to detect drift.
+	ScriptSHA256 string `json:"script_sha256,omitempty"`
 	// InstallFailed is true when the install script exited non-zero. The
 	// manifest is still written (so the partial install can be cleaned up)
 	// but `list` surfaces the state and uninstall prints a warning.
-	InstallFailed bool      `json:"install_failed,omitempty"`
-	Files         []File    `json:"files"`
+	InstallFailed bool   `json:"install_failed,omitempty"`
+	Files         []File `json:"files"`
 }
 
 func (m *Manifest) Write() error {
@@ -180,4 +184,63 @@ func (i *Index) ListSorted() []IndexEntry {
 	}
 	sort.Slice(out, func(a, b int) bool { return out[a].InstalledAt.After(out[b].InstalledAt) })
 	return out
+}
+
+// -------------- history journal --------------
+
+// JournalEntry is one row of the state-change log. Appended to
+// $FURE_HOME/history.jsonl by install/uninstall/upgrade/clean/gc.
+type JournalEntry struct {
+	Time    time.Time `json:"time"`
+	Action  string    `json:"action"` // install | install_failed | uninstall | upgrade | clean | gc
+	Package string    `json:"package"`
+	Source  string    `json:"source,omitempty"`
+	Script  string    `json:"script_sha256,omitempty"`
+	Files   int       `json:"files,omitempty"`
+	Note    string    `json:"note,omitempty"`
+}
+
+func journalPath() string { return filepath.Join(paths.DataDir(), "history.jsonl") }
+
+// AppendJournal appends e as one JSON line. Errors are non-fatal — a
+// missing journal entry is annoying, not a reason to fail the whole op.
+func AppendJournal(e JournalEntry) error {
+	if err := os.MkdirAll(paths.DataDir(), 0o755); err != nil {
+		return err
+	}
+	b, err := json.Marshal(e)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(journalPath(), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.Write(append(b, '\n'))
+	return err
+}
+
+// LoadJournal reads every entry. Returned in file order (oldest first);
+// CLI reverses for display.
+func LoadJournal() ([]JournalEntry, error) {
+	b, err := os.ReadFile(journalPath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var out []JournalEntry
+	for _, line := range strings.Split(string(b), "\n") {
+		if line == "" {
+			continue
+		}
+		var e JournalEntry
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out, nil
 }
