@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 
 	"github.com/ferret/ferret/internal/manifest"
 	"github.com/ferret/ferret/internal/paths"
@@ -48,6 +49,19 @@ func Uninstall(opts Options) (*Report, error) {
 	}
 
 	rep := &Report{}
+
+	// Privilege gate: if any CREATED file or dir is owned by a user other
+	// than the one running ferret, we won't be able to delete it. Fail
+	// fast with a clear message instead of spraying EPERM errors.
+	if os.Geteuid() != 0 {
+		if owner, path := firstForeignOwnedPath(m); owner != "" {
+			fmt.Fprintf(opts.Stderr,
+				"ferret: this package has files owned by uid %s (e.g. %s);\n"+
+					"  re-run as: sudo ferret uninstall %s\n",
+				owner, path, opts.Name)
+			return nil, fmt.Errorf("privilege mismatch (need to run as root)")
+		}
+	}
 
 	// Drift pass first. A file is "drifted" if its current content differs
 	// from the recorded SHA for CREATED or from PostSHA256 for MODIFIED.
@@ -240,6 +254,31 @@ func Uninstall(opts Options) (*Report, error) {
 		fmt.Fprintf(opts.Stderr, "  error: %s\n", e)
 	}
 	return rep, nil
+}
+
+// firstForeignOwnedPath walks the manifest's CREATED entries and returns
+// the first path whose on-disk owner isn't the current user, with the
+// owner's uid as a decimal string. Returns "" if nothing's foreign-owned
+// or if any stat fails (we assume best effort).
+func firstForeignOwnedPath(m *manifest.Manifest) (string, string) {
+	me := os.Geteuid()
+	for _, f := range m.Files {
+		if f.Op != manifest.Created {
+			continue
+		}
+		st, err := os.Lstat(f.Path)
+		if err != nil {
+			continue
+		}
+		sys, ok := st.Sys().(*syscall.Stat_t)
+		if !ok {
+			continue
+		}
+		if int(sys.Uid) != me {
+			return fmt.Sprintf("%d", sys.Uid), f.Path
+		}
+	}
+	return "", ""
 }
 
 // otherPackageOwners scans every installed manifest except `self` and

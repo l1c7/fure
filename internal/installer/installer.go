@@ -28,10 +28,11 @@ type Options struct {
 	Name     string
 	URL      string // either URL or File must be set
 	File     string
-	Review   bool // page the script and confirm
-	Yes      bool // skip confirmation
-	Force    bool // if package exists, uninstall it first
-	NoVT     bool // skip VirusTotal check even if an API key is set
+	Review   bool          // page the script and confirm
+	Yes      bool          // skip confirmation
+	Force    bool          // if package exists, uninstall it first
+	NoVT     bool          // skip VirusTotal check even if an API key is set
+	Timeout  time.Duration // kill the install if it exceeds this; 0 = unlimited
 	Shell    string
 	ExtraEnv []string
 	Stdout   io.Writer
@@ -72,16 +73,23 @@ func Install(opts Options) error {
 		return err
 	}
 
+	// If we abort before the manifest is written, scrub pkgDir rather
+	// than leaving a half-package on disk that `list` would surface.
+	manifestWritten := false
+	defer func() {
+		if !manifestWritten {
+			os.RemoveAll(pkgDir)
+		}
+	}()
+
 	scriptPath := filepath.Join(pkgDir, "install.sh")
 
 	if opts.URL != "" {
 		if err := fetch(opts.URL, scriptPath); err != nil {
-			os.RemoveAll(pkgDir)
 			return fmt.Errorf("fetch %s: %w", opts.URL, err)
 		}
 	} else {
 		if err := copyFileLocal(opts.File, scriptPath); err != nil {
-			os.RemoveAll(pkgDir)
 			return fmt.Errorf("copy %s: %w", opts.File, err)
 		}
 	}
@@ -108,7 +116,6 @@ func Install(opts Options) error {
 				fmt.Fprintln(opts.Stdout, vtRes.Format())
 				if vtRes.IsBlocker() && !opts.Yes {
 					if !confirm(opts.Stdin, opts.Stdout, "VirusTotal flagged this file — run it anyway?") {
-						os.RemoveAll(pkgDir)
 						return errors.New("aborted by user after VT warning")
 					}
 				}
@@ -118,19 +125,16 @@ func Install(opts Options) error {
 
 	if opts.Review {
 		if err := review(scriptPath, opts.Stdout); err != nil {
-			os.RemoveAll(pkgDir)
 			return err
 		}
 		if !opts.Yes {
 			if !confirm(opts.Stdin, opts.Stdout, "Run this install script?") {
-				os.RemoveAll(pkgDir)
 				return errors.New("aborted")
 			}
 		}
 	} else if !opts.Yes {
 		fmt.Fprintf(opts.Stdout, "ferret: about to run %s under tracking.\n", scriptPath)
 		if !confirm(opts.Stdin, opts.Stdout, "Proceed?") {
-			os.RemoveAll(pkgDir)
 			return errors.New("aborted")
 		}
 	}
@@ -146,7 +150,6 @@ func Install(opts Options) error {
 	// and tell the user to re-run as root. If ferret itself is root, in-script
 	// sudo is a no-op and the tracer sees everything.
 	if usesSudo, hit := scriptUsesSudo(scriptPath); usesSudo && os.Geteuid() != 0 {
-		os.RemoveAll(pkgDir)
 		return fmt.Errorf("install: this script invokes %s on its own, which would escape the tracer;\n"+
 			"  re-run as:  sudo ferret install %s %s\n"+
 			"  (ferret running as root follows all children and keeps your HOME intact)",
@@ -191,13 +194,18 @@ func Install(opts Options) error {
 		}
 	}
 
-	fmt.Fprintf(opts.Stdout, "ferret: running %s %s (tracking enabled)\n", shell, scriptPath)
+	if opts.Timeout > 0 {
+		fmt.Fprintf(opts.Stdout, "ferret: running %s %s (tracking enabled, timeout %s)\n", shell, scriptPath, opts.Timeout)
+	} else {
+		fmt.Fprintf(opts.Stdout, "ferret: running %s %s (tracking enabled)\n", shell, scriptPath)
+	}
 	res, err := tracker.Run(tracker.Options{
 		Command: []string{shell, scriptPath},
 		Stdout:  opts.Stdout,
 		Stderr:  opts.Stderr,
 		LogPath: logPath,
 		Env:     childEnv,
+		Timeout: opts.Timeout,
 		Prescan: trackerPrescan,
 	}, backupDir)
 	if err != nil {
@@ -215,6 +223,8 @@ func Install(opts Options) error {
 		return fmt.Errorf("write manifest: %w", err)
 	}
 
+	manifestWritten = true
+
 	idx, err := manifest.LoadIndex()
 	if err != nil {
 		return err
@@ -222,6 +232,13 @@ func Install(opts Options) error {
 	idx.Upsert(m)
 	if err := idx.Save(); err != nil {
 		return err
+	}
+
+	// If we're root via sudo, hand ownership of everything ferret wrote
+	// back to the invoking user so they can `ferret list` / inspect
+	// backups without needing sudo.
+	if uid, gid, ok := util.SudoUserIDs(); ok {
+		_ = util.ChownTree(paths.DataDir(), uid, gid)
 	}
 
 	status := "installed"

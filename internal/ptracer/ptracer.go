@@ -23,9 +23,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/ferret/ferret/internal/manifest"
 	"github.com/ferret/ferret/internal/paths"
@@ -41,6 +43,7 @@ type Options struct {
 	Stderr  io.Writer
 	LogPath string
 	Env     []string // if non-nil, replaces the child's environment
+	Timeout time.Duration
 
 	Prescan map[string]*PrescanEntry
 }
@@ -87,15 +90,16 @@ type touched struct {
 
 type tracee struct {
 	pid int
-	cwd string
 	// pendingPath carries the resolved absolute path from syscall-entry to
-	// syscall-exit, so we only act on successful syscalls.
-	pendingPath  string
-	pendingPath2 string // dst side for rename/link/etc.
-	pendingOp    op
-	pendingOp2   op
-	// pendingChdir, if set, is applied to cwd iff the syscall returns 0.
-	pendingChdir string
+	// syscall-exit, so we only act on successful syscalls. pendingSyscall
+	// is the syscall number we expect to see at the exit stop; a mismatch
+	// means a signal or other interleaving confused us and we drop the
+	// pending event rather than mis-pair entry/exit.
+	pendingPath    string
+	pendingPath2   string
+	pendingOp      op
+	pendingOp2     op
+	pendingSyscall uint64
 }
 
 // Run is the ptracer's main entry point. It mirrors tracker.Run's signature.
@@ -144,12 +148,14 @@ func Run(opts Options, backupDir string) (*Result, error) {
 
 	st := &state{
 		rootPID:     rootPID,
-		tracees:     map[int]*tracee{rootPID: {pid: rootPID, cwd: initialCWD}},
+		tracees:     map[int]*tracee{rootPID: {pid: rootPID}},
 		byPath:      map[string]*touched{},
 		usedBackups: map[string]int{},
 		backupDir:   backupDir,
+		maxBackup:   maxBackupBytes(),
 		log:         logW,
 	}
+	_ = initialCWD // kept for API compatibility; cwd is read live from /proc
 	// Seed prescan.
 	for p, pe := range opts.Prescan {
 		t := &touched{prescanned: true}
@@ -179,6 +185,18 @@ func Run(opts Options, backupDir string) (*Result, error) {
 		return nil, fmt.Errorf("resume: %w", err)
 	}
 
+	// Install timeout: when it fires, SIGKILL the install's process
+	// group. The tracer loop sees the group exit and returns.
+	var timedOut bool
+	if opts.Timeout > 0 {
+		pgid := rootPID
+		timer := time.AfterFunc(opts.Timeout, func() {
+			timedOut = true
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		})
+		defer timer.Stop()
+	}
+
 	exitErr := traceLoop(st)
 
 	// Wait for the top-level exec.Cmd bookkeeping. The exit status we care
@@ -186,9 +204,12 @@ func Run(opts Options, backupDir string) (*Result, error) {
 	_ = cmd.Wait()
 
 	result := &Result{BackupDir: backupDir}
-	if exitErr != nil && !errors.Is(exitErr, errAllDone) {
+	switch {
+	case timedOut:
+		result.ExitErr = fmt.Errorf("install timed out after %s", opts.Timeout)
+	case exitErr != nil && !errors.Is(exitErr, errAllDone):
 		result.ExitErr = exitErr
-	} else if st.rootExitStatus != 0 {
+	case st.rootExitStatus != 0:
 		result.ExitErr = fmt.Errorf("install exited with status %d", st.rootExitStatus)
 	}
 
@@ -267,7 +288,20 @@ type state struct {
 	byPath      map[string]*touched
 	usedBackups map[string]int
 	backupDir   string
+	maxBackup   int64
 	log         io.Writer
+}
+
+// maxBackupBytes mirrors tracker.maxBackupBytes; kept local to avoid a
+// cycle. Returns 100 MiB by default; override with FERRET_MAX_BACKUP_MB.
+func maxBackupBytes() int64 {
+	if v := os.Getenv("FERRET_MAX_BACKUP_MB"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err == nil {
+			return n * 1024 * 1024
+		}
+	}
+	return 100 * 1024 * 1024
 }
 
 var errAllDone = errors.New("ptracer: tracee tree exited")
@@ -334,9 +368,7 @@ func traceLoop(st *state) error {
 				childPID, err := syscall.PtraceGetEventMsg(pid)
 				if err == nil {
 					if _, ok := st.tracees[int(childPID)]; !ok {
-						st.tracees[int(childPID)] = &tracee{pid: int(childPID), cwd: t.cwd}
-					} else {
-						st.tracees[int(childPID)].cwd = t.cwd
+						st.tracees[int(childPID)] = &tracee{pid: int(childPID)}
 					}
 				}
 				_ = syscall.PtraceSyscall(pid, 0)
@@ -357,17 +389,24 @@ func traceLoop(st *state) error {
 }
 
 // handleSyscallStop is called for every syscall-stop (entry OR exit). We
-// distinguish entry vs exit by tracking "in-syscall" state per tracee:
-// toggles on each stop.
+// pair entry with exit by remembering the syscall number at entry and
+// verifying it matches at exit — otherwise a mid-syscall signal (which
+// can let the signal handler run its own syscalls before our original
+// returns) would mis-pair the next entry as our exit.
 func handleSyscallStop(st *state, t *tracee) {
 	var r regs
 	if err := syscall.PtraceGetRegs(t.pid, &r); err != nil {
 		return
 	}
-	// A pending op means we're at EXIT (entry stored it).
-	if t.pendingOp != "" || t.pendingOp2 != "" || t.pendingChdir != "" {
-		exitSyscall(st, t, &r)
-		return
+	if t.pendingOp != "" || t.pendingOp2 != "" {
+		if syscallNum(&r) == t.pendingSyscall {
+			exitSyscall(st, t, &r)
+			return
+		}
+		// Lost sync — drop the pending and treat this stop as a new entry.
+		t.pendingPath, t.pendingOp = "", ""
+		t.pendingPath2, t.pendingOp2 = "", ""
+		t.pendingSyscall = 0
 	}
 	entrySyscall(st, t, &r)
 }
@@ -375,23 +414,6 @@ func handleSyscallStop(st *state, t *tracee) {
 func entrySyscall(st *state, t *tracee, r *regs) {
 	num := syscallNum(r)
 	switch num {
-	case sysChdir:
-		path := peekString(t.pid, uintptr(argAt(r, 0)))
-		if path == "" {
-			return
-		}
-		if !strings.HasPrefix(path, "/") {
-			path = filepath.Clean(filepath.Join(t.cwd, path))
-		} else {
-			path = filepath.Clean(path)
-		}
-		t.pendingChdir = path
-	case sysFchdir:
-		// Resolve fd to path via /proc/<pid>/fd/<n>.
-		fd := int(argAt(r, 0))
-		if link, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/%d", t.pid, fd)); err == nil {
-			t.pendingChdir = link
-		}
 	case sysOpenat, sysOpen:
 		var flags uint64
 		var dirfd int64
@@ -537,20 +559,15 @@ func entrySyscall(st *state, t *tracee, r *regs) {
 		t.pendingPath = path
 		t.pendingOp = opTrunc
 		snapshotIfNew(st, path)
+	default:
+		return // unhandled; not a file-affecting syscall we care about
 	}
+	// We're pending an exit; remember the syscall number for pairing.
+	t.pendingSyscall = num
 }
 
 func exitSyscall(st *state, t *tracee, r *regs) {
-	ret := returnVal(r)
-	// Chdir success resolves cwd here; failure leaves cwd intact.
-	if t.pendingChdir != "" {
-		if ret == 0 {
-			t.cwd = t.pendingChdir
-		}
-		t.pendingChdir = ""
-		return
-	}
-	success := ret >= 0
+	success := returnVal(r) >= 0
 	if success {
 		if t.pendingPath != "" && t.pendingOp != "" {
 			record(st, t.pendingPath, t.pendingOp)
@@ -561,6 +578,7 @@ func exitSyscall(st *state, t *tracee, r *regs) {
 	}
 	t.pendingPath, t.pendingOp = "", ""
 	t.pendingPath2, t.pendingOp2 = "", ""
+	t.pendingSyscall = 0
 }
 
 // record is called at syscall exit for a successful syscall. By then the
@@ -607,6 +625,9 @@ func snapshotIfNew(st *state, path string) {
 	if h, _ := util.SHA256File(path); h != "" {
 		t.preSHA = h
 	}
+	if st.maxBackup > 0 && st2.Size > st.maxBackup {
+		return
+	}
 	name := uniqueBackupName(path, st.usedBackups)
 	dst := filepath.Join(st.backupDir, name)
 	if err := copyFile(path, dst); err == nil {
@@ -637,6 +658,16 @@ func peekString(pid int, addr uintptr) string {
 	return string(buf)
 }
 
+// cwdOf reads the tracee's current cwd straight from the kernel. This is
+// always correct — including for threads that share cwd via CLONE_FS —
+// because the tracee is paused in syscall-stop when we call this.
+func cwdOf(pid int) string {
+	if link, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", pid)); err == nil {
+		return link
+	}
+	return "/"
+}
+
 func resolveAbs(t *tracee, path string) string {
 	if path == "" {
 		return ""
@@ -644,7 +675,7 @@ func resolveAbs(t *tracee, path string) string {
 	if strings.HasPrefix(path, "/") {
 		return filepath.Clean(path)
 	}
-	return filepath.Clean(filepath.Join(t.cwd, path))
+	return filepath.Clean(filepath.Join(cwdOf(t.pid), path))
 }
 
 func resolveAt(t *tracee, dirfd int64, path string) string {
@@ -655,14 +686,12 @@ func resolveAt(t *tracee, dirfd int64, path string) string {
 		return filepath.Clean(path)
 	}
 	if dirfd == atFDCWD {
-		return filepath.Clean(filepath.Join(t.cwd, path))
+		return filepath.Clean(filepath.Join(cwdOf(t.pid), path))
 	}
-	// Resolve the dirfd via /proc/<pid>/fd.
 	if link, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/%d", t.pid, dirfd)); err == nil {
 		return filepath.Clean(filepath.Join(link, path))
 	}
-	// Fall back to cwd — best we can do without a working fd.
-	return filepath.Clean(filepath.Join(t.cwd, path))
+	return filepath.Clean(filepath.Join(cwdOf(t.pid), path))
 }
 
 func anyWriteFlag(flags uint64) bool {

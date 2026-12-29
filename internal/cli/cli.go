@@ -40,6 +40,7 @@ Common flags for install:
   --force         reinstall over an existing package
   --no-vt         skip VirusTotal check even if FERRET_VT_API_KEY is set
   --shell SHELL   interpreter (default: bash)
+  --timeout DUR   kill the install if it exceeds DUR (e.g. 10m); 0 = unlimited
 
 Environment:
   FERRET_HOME           override data dir (default: $XDG_DATA_HOME/ferret)
@@ -77,6 +78,7 @@ func Run(args []string) error {
 func cmdInstall(args []string) error {
 	positionals, flags := splitPositionalFlags(args, map[string]bool{
 		"--from": true, "-from": true, "--shell": true, "-shell": true,
+		"--timeout": true, "-timeout": true,
 	})
 	fs := flag.NewFlagSet("install", flag.ContinueOnError)
 	from := fs.String("from", "", "local script path")
@@ -85,6 +87,7 @@ func cmdInstall(args []string) error {
 	force := fs.Bool("force", false, "reinstall over an existing package")
 	noVT := fs.Bool("no-vt", false, "skip VirusTotal check even if FERRET_VT_API_KEY is set")
 	shell := fs.String("shell", "bash", "interpreter")
+	timeout := fs.Duration("timeout", 0, "kill the install if it exceeds this (e.g. 10m, 2h); 0 = unlimited")
 	if err := fs.Parse(flags); err != nil {
 		return err
 	}
@@ -100,17 +103,18 @@ func cmdInstall(args []string) error {
 		url = positionals[1]
 	}
 	return installer.Install(installer.Options{
-		Name:   name,
-		URL:    url,
-		File:   *from,
-		Review: *review,
-		Yes:    *yes,
-		Force:  *force,
-		NoVT:   *noVT,
-		Shell:  *shell,
-		Stdout: os.Stdout,
-		Stderr: os.Stderr,
-		Stdin:  os.Stdin,
+		Name:    name,
+		URL:     url,
+		File:    *from,
+		Review:  *review,
+		Yes:     *yes,
+		Force:   *force,
+		NoVT:    *noVT,
+		Shell:   *shell,
+		Timeout: *timeout,
+		Stdout:  os.Stdout,
+		Stderr:  os.Stderr,
+		Stdin:   os.Stdin,
 	})
 }
 
@@ -211,13 +215,19 @@ func cmdWhich(args []string) error {
 		return errors.New("which: missing <path>")
 	}
 	needle := args[0]
-	// Normalize: resolve against cwd if relative, strip trailing slashes.
 	if !filepath.IsAbs(needle) {
 		if abs, err := filepath.Abs(needle); err == nil {
 			needle = abs
 		}
 	}
 	needle = filepath.Clean(needle)
+	// Also try the fully resolved form — the manifest might record the
+	// symlink target (e.g. /home/user/.bun/bin/bun) even though the user
+	// typed a path that passes through a symlink.
+	needles := []string{needle}
+	if resolved, err := filepath.EvalSymlinks(needle); err == nil && resolved != needle {
+		needles = append(needles, resolved)
+	}
 
 	idx, err := manifest.LoadIndex()
 	if err != nil {
@@ -227,6 +237,15 @@ func cmdWhich(args []string) error {
 		Pkg  string
 		Op   manifest.FileOp
 		Mode string
+		Path string
+	}
+	match := func(p string) bool {
+		for _, n := range needles {
+			if p == n {
+				return true
+			}
+		}
+		return false
 	}
 	for name := range idx.Packages {
 		m, err := manifest.Load(name)
@@ -234,12 +253,13 @@ func cmdWhich(args []string) error {
 			continue
 		}
 		for _, f := range m.Files {
-			if f.Path == needle {
+			if match(f.Path) {
 				hits = append(hits, struct {
 					Pkg  string
 					Op   manifest.FileOp
 					Mode string
-				}{name, f.Op, f.Mode})
+					Path string
+				}{name, f.Op, f.Mode, f.Path})
 			}
 		}
 	}
@@ -254,7 +274,7 @@ func cmdWhich(args []string) error {
 		if mode == "" {
 			mode = "-"
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", h.Pkg, h.Op, mode, needle)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", h.Pkg, h.Op, mode, h.Path)
 	}
 	return w.Flush()
 }

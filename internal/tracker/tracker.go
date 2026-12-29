@@ -19,8 +19,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/ferret/ferret/internal/manifest"
 	"github.com/ferret/ferret/internal/parser"
@@ -46,6 +48,7 @@ func runPtrace(opts Options, backupDir string) (*Result, error) {
 		Stderr:  opts.Stderr,
 		LogPath: opts.LogPath,
 		Env:     opts.Env,
+		Timeout: opts.Timeout,
 		Prescan: ppre,
 	}, backupDir)
 	if err != nil {
@@ -78,6 +81,9 @@ type Options struct {
 	// installer to pin HOME to the invoking user's home when ferret is
 	// running via sudo.
 	Env []string
+
+	// Timeout, if > 0, kills the install process group when exceeded.
+	Timeout time.Duration
 
 	// Prescan maps absolute paths to their pre-install state (captured by
 	// package prescan). Entries cover the "likely-modified" config files
@@ -161,6 +167,17 @@ func Run(opts Options, backupDir string) (*Result, error) {
 	}
 	straceW.Close()
 
+	var timeoutTimer *time.Timer
+	timedOut := false
+	if opts.Timeout > 0 {
+		pgid := cmd.Process.Pid
+		timeoutTimer = time.AfterFunc(opts.Timeout, func() {
+			timedOut = true
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		})
+		defer timeoutTimer.Stop()
+	}
+
 	var logW io.Writer = io.Discard
 	if opts.LogPath != "" {
 		f, err := os.Create(opts.LogPath)
@@ -187,6 +204,7 @@ func Run(opts Options, backupDir string) (*Result, error) {
 		byPath[path] = t
 	}
 
+	maxBackupBytes := maxBackupBytes()
 	snapshot := func(path string, t *touched) {
 		if t.prescanned || t.preExists {
 			return
@@ -203,6 +221,12 @@ func Run(opts Options, backupDir string) (*Result, error) {
 		h, _ := util.SHA256File(path)
 		if h != "" {
 			t.preSHA = h
+		}
+		// Skip copying huge pre-images; drift detection still works via the
+		// hash, and the entry will be marked backup_unreliable so the
+		// uninstaller refuses to restore from a backup we don't have.
+		if maxBackupBytes > 0 && st.Size > maxBackupBytes {
+			return
 		}
 		name := uniqueBackupName(path, usedBackupNames)
 		dst := filepath.Join(backupDir, name)
@@ -238,6 +262,9 @@ func Run(opts Options, backupDir string) (*Result, error) {
 
 	if scanErr := scanner.Err(); scanErr != nil {
 		return nil, fmt.Errorf("read strace output: %w", scanErr)
+	}
+	if timedOut {
+		waitErr = fmt.Errorf("install timed out after %s", opts.Timeout)
 	}
 	if waitErr != nil {
 		fmt.Fprintf(opts.Stderr, "ferret: install command exited with error: %v\n", waitErr)
@@ -369,6 +396,18 @@ func classify(t *touched, postExists bool) (manifest.FileOp, bool) {
 // sha256 of empty bytes: files that look empty at snapshot time should not be
 // treated as "had meaningful content before the install."
 const sha256Empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+// maxBackupBytes returns the pre-image copy limit in bytes. Defaults to
+// 100 MiB; override via FERRET_MAX_BACKUP_MB. 0 means "no limit".
+func maxBackupBytes() int64 {
+	if v := os.Getenv("FERRET_MAX_BACKUP_MB"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err == nil {
+			return n * 1024 * 1024
+		}
+	}
+	return 100 * 1024 * 1024
+}
 
 func uniqueBackupName(path string, used map[string]int) string {
 	base := strings.ReplaceAll(strings.TrimPrefix(path, "/"), "/", "_")

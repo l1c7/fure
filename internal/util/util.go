@@ -5,7 +5,48 @@ import (
 	"encoding/hex"
 	"io"
 	"os"
+	"os/user"
+	"path/filepath"
+	"strconv"
 )
+
+// SudoUserIDs returns (uid, gid, ok) for SUDO_USER when ferret is running
+// as root via sudo. Returns ok=false when we're not root, there's no
+// SUDO_USER, or the lookup fails.
+func SudoUserIDs() (int, int, bool) {
+	if os.Geteuid() != 0 {
+		return 0, 0, false
+	}
+	name := os.Getenv("SUDO_USER")
+	if name == "" || name == "root" {
+		return 0, 0, false
+	}
+	u, err := user.Lookup(name)
+	if err != nil {
+		return 0, 0, false
+	}
+	uid, err1 := strconv.Atoi(u.Uid)
+	gid, err2 := strconv.Atoi(u.Gid)
+	if err1 != nil || err2 != nil {
+		return 0, 0, false
+	}
+	return uid, gid, true
+}
+
+// ChownTree chowns path and everything under it to uid/gid. Silent on
+// missing paths; logs the first error back from filepath.WalkDir but
+// keeps going. Only chowns if the current owner differs.
+func ChownTree(root string, uid, gid int) error {
+	return filepath.WalkDir(root, func(p string, _ os.DirEntry, err error) error {
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		return os.Lchown(p, uid, gid)
+	})
+}
 
 // SHA256File hashes a regular file or symlink. For a symlink it hashes the
 // link target string with a prefix so it can't collide with a regular file.
