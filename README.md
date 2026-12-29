@@ -16,9 +16,17 @@ Requires Go 1.21+. On Debian/Ubuntu/Kali you'll also want `strace`
 installed if you intend to use the fallback tracer path (not needed
 for the default ptrace tracer).
 
+The quick way:
+
+```bash
+go install github.com/l1c7/fure/cmd/fure@latest
+```
+
+Or from source:
+
 ```bash
 git clone https://github.com/l1c7/fure.git
-cd codename-fure
+cd fure
 go build -o fure ./cmd/fure
 # optional: put it on PATH
 sudo install -m 0755 fure /usr/local/bin/fure
@@ -42,14 +50,21 @@ Other subcommands:
 
 ```bash
 fure list                      # installed packages
+fure show bun                  # detailed info for one package
 fure files bun                 # paths owned by a package
 fure which ~/.bun/bin/bun      # which package owns this path?
 fure verify bun                # hash-check against the manifest
+fure diff bun                  # show drift and missing files
+fure history                   # chronological log of installs/uninstalls
+fure history bun               # ...filtered to one package
+fure upgrade bun               # re-fetch the source URL, reinstall if changed
 fure uninstall bun             # delete CREATED files, leave MODIFIED alone
 fure uninstall bun --dry-run   # preview, touch nothing
 fure uninstall bun --restore-modified   # also revert .bashrc-style changes
 fure install bun --force ...   # reinstall over an existing package
 fure install bun --timeout 10m # give up if the install hangs
+fure clean --older-than 720h   # report pre-image backups older than 30d
+fure clean --older-than 720h --yes   # ...and actually prune them
 fure gc                        # sweep orphaned package dirs (SIGKILLed installs)
 ```
 
@@ -75,11 +90,23 @@ fure install sketchy https://example.com/install.sh
 ```
 $XDG_DATA_HOME/fure/   (or ~/.local/share/fure/, or $FURE_HOME)
 ├── index.json           top-level list of installed packages
+├── index.json.lock      flock file (serializes concurrent installs)
+├── history.jsonl        append-only log of installs/uninstalls/upgrades
 └── packages/<name>/
     ├── manifest.json    every tracked file + its op and hashes
     ├── install.sh       the script that ran
     ├── install.log      strace output (empty under the ptrace tracer)
     └── backups/         pre-install copies of MODIFIED files
+```
+
+## Environment
+
+```
+FURE_HOME              override data dir (default: $XDG_DATA_HOME/fure)
+FURE_VT_API_KEY        VirusTotal API key for script lookup
+FURE_USE_STRACE=1      use the strace fallback tracer instead of ptrace
+FURE_ALLOW_PREFIXES    colon-separated prefixes to allow despite blacklist
+FURE_MAX_BACKUP_MB     cap for pre-image backup size (default 100; 0 = unlimited)
 ```
 
 ## How it works
@@ -148,4 +175,4 @@ sudo fure uninstall foo
 
 ## License
 
-TBD — if you want to redistribute, open an issue first.
+MIT. See `LICENSE`.

@@ -21,7 +21,7 @@ import (
 	"github.com/l1c7/fure/internal/util"
 )
 
-const usage = `fure — tracked curl|bash installer (codename)
+const usage = `fure — tracked curl|bash installer
 
 Usage:
   fure install <name> <url>        fetch + run under tracking
@@ -55,8 +55,11 @@ Common flags for install:
   --timeout DUR   kill the install if it exceeds DUR (e.g. 10m); 0 = unlimited
 
 Environment:
-  FURE_HOME           override data dir (default: $XDG_DATA_HOME/fure)
-  FURE_VT_API_KEY     enables VirusTotal lookup before install
+  FURE_HOME              override data dir (default: $XDG_DATA_HOME/fure)
+  FURE_VT_API_KEY        VirusTotal API key for script lookup
+  FURE_USE_STRACE=1      use the strace fallback tracer
+  FURE_ALLOW_PREFIXES    colon-separated prefixes to allow despite blacklist
+  FURE_MAX_BACKUP_MB     pre-image backup cap in MiB (default 100; 0 = unlimited)
 `
 
 func Run(args []string) error {
