@@ -20,6 +20,7 @@ import (
 	"github.com/l1c7/fure/internal/lockfile"
 	"github.com/l1c7/fure/internal/manifest"
 	"github.com/l1c7/fure/internal/paths"
+	"github.com/l1c7/fure/internal/sandbox"
 	"github.com/l1c7/fure/internal/uninstaller"
 	"github.com/l1c7/fure/internal/util"
 )
@@ -48,6 +49,17 @@ Usage:
       --roots PATHS                  colon-separated extra dirs to scan
       --all                          scan every installed package
   fure dryrun <name> <url|FILE>    run install in a bwrap sandbox; nothing persists
+  fure sandbox install <name> <url|--from FILE>
+                                   install into a persistent overlay sandbox
+      --entry PATH                   where 'fure sandbox run' should exec from
+      --net none|share               default net policy (default: none)
+      --shell SHELL                  interpreter (default: bash)
+      --timeout DUR                  kill the install after DUR
+  fure sandbox run <name> [args...]  exec the installed entry point in the sandbox
+      --entry PATH                   override the recorded entry
+      --net none|share               override the recorded net policy
+  fure sandbox list                  list every installed sandbox
+  fure sandbox uninstall <name>      drop the sandbox overlay
   fure clean                       prune pre-image backups older than --older-than
       --older-than DUR               e.g. 720h (30d); default: report only
       --yes                          delete without confirming
@@ -139,9 +151,164 @@ func Run(args []string) error {
 		return cmdDryRun(args[1:])
 	case "lock":
 		return cmdLock(args[1:])
+	case "sandbox":
+		return cmdSandbox(args[1:])
 	default:
 		return fmt.Errorf("unknown command %q (try `fure help`)", args[0])
 	}
+}
+
+// cmdSandbox dispatches sandbox subcommands: install, run, list, uninstall.
+func cmdSandbox(args []string) error {
+	if len(args) == 0 {
+		return errors.New("sandbox: missing subcommand (install|run|list|uninstall)")
+	}
+	switch args[0] {
+	case "install":
+		return cmdSandboxInstall(args[1:])
+	case "run":
+		return cmdSandboxRun(args[1:])
+	case "list":
+		return cmdSandboxList(args[1:])
+	case "uninstall":
+		return cmdSandboxUninstall(args[1:])
+	default:
+		return fmt.Errorf("sandbox: unknown subcommand %q", args[0])
+	}
+}
+
+func cmdSandboxInstall(args []string) error {
+	positionals, flags := splitPositionalFlags(args, map[string]bool{
+		"--from": true, "-from": true,
+		"--entry": true, "-entry": true,
+		"--net": true, "-net": true,
+		"--shell": true, "-shell": true,
+		"--timeout": true, "-timeout": true,
+	})
+	fs := flag.NewFlagSet("sandbox install", flag.ContinueOnError)
+	from := fs.String("from", "", "local install script (instead of URL)")
+	entry := fs.String("entry", "", "path to the binary `fure sandbox run` should exec")
+	net := fs.String("net", "none", "network policy: none (isolated) | share (host netns)")
+	shell := fs.String("shell", "bash", "interpreter")
+	timeout := fs.Duration("timeout", 10*time.Minute, "kill the install after this")
+	if err := fs.Parse(flags); err != nil {
+		return err
+	}
+	if len(positionals) == 0 {
+		return errors.New("sandbox install: missing <name>")
+	}
+	name := positionals[0]
+	url := ""
+	if *from == "" {
+		if len(positionals) < 2 {
+			return errors.New("sandbox install: missing <url> (or pass --from FILE)")
+		}
+		url = positionals[1]
+	}
+	return sandbox.Install(sandbox.InstallOpts{
+		Name:    name,
+		URL:     url,
+		File:    *from,
+		Entry:   *entry,
+		Net:     *net,
+		Shell:   *shell,
+		Timeout: *timeout,
+		Stdout:  os.Stdout,
+		Stderr:  os.Stderr,
+		Stdin:   os.Stdin,
+	})
+}
+
+func cmdSandboxRun(args []string) error {
+	positionals, flags := splitPositionalFlags(args, map[string]bool{
+		"--entry": true, "-entry": true,
+		"--net": true, "-net": true,
+	})
+	fs := flag.NewFlagSet("sandbox run", flag.ContinueOnError)
+	entry := fs.String("entry", "", "override the recorded entry point")
+	net := fs.String("net", "", "override net policy: none | share")
+	if err := fs.Parse(flags); err != nil {
+		return err
+	}
+	if len(positionals) == 0 {
+		return errors.New("sandbox run: missing <name>")
+	}
+	name := positionals[0]
+	return sandbox.Run(sandbox.RunOpts{
+		Name:   name,
+		Entry:  *entry,
+		Net:    *net,
+		Args:   positionals[1:],
+		Stdin:  os.Stdin,
+		Stdout: os.Stdout,
+		Stderr: os.Stderr,
+	})
+}
+
+func cmdSandboxList(args []string) error {
+	asJSON, _ := extractJSONFlag(args)
+	names, err := sandbox.List()
+	if err != nil {
+		return err
+	}
+	type row struct {
+		Name       string    `json:"name"`
+		Source     string    `json:"source,omitempty"`
+		InstalledAt time.Time `json:"installed_at"`
+		Entry      string    `json:"entry,omitempty"`
+		RC         int       `json:"install_rc"`
+		Net        string    `json:"net_default"`
+	}
+	var rows []row
+	for _, n := range names {
+		md, err := sandbox.Load(n)
+		if err != nil {
+			continue
+		}
+		rows = append(rows, row{
+			Name: md.Name, Source: md.Source,
+			InstalledAt: md.InstalledAt,
+			Entry:       md.Entry,
+			RC:          md.InstallRC,
+			Net:         md.NetDefault,
+		})
+	}
+	if asJSON {
+		if rows == nil {
+			rows = []row{}
+		}
+		return writeJSON(rows)
+	}
+	if len(rows) == 0 {
+		fmt.Println("(no sandboxes)")
+		return nil
+	}
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "NAME\tRC\tNET\tENTRY\tSOURCE")
+	for _, r := range rows {
+		src := r.Source
+		if src == "" {
+			src = "(local)"
+		}
+		entry := r.Entry
+		if entry == "" {
+			entry = "-"
+		}
+		fmt.Fprintf(w, "%s\t%d\t%s\t%s\t%s\n", r.Name, r.RC, r.Net, entry, src)
+	}
+	return w.Flush()
+}
+
+func cmdSandboxUninstall(args []string) error {
+	if len(args) == 0 {
+		return errors.New("sandbox uninstall: missing <name>")
+	}
+	name := args[0]
+	if err := sandbox.Uninstall(name); err != nil {
+		return err
+	}
+	fmt.Printf("sandbox: removed %q\n", name)
+	return nil
 }
 
 func cmdInstall(args []string) error {
@@ -446,6 +613,50 @@ func cmdShow(args []string) error {
 		return nil
 	})
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	if len(m.SideEffectCalls) > 0 {
+		defer func() {
+			fmt.Printf("\nside-effect invocations recorded:\n")
+			for _, c := range m.SideEffectCalls {
+				fmt.Printf("  %s\n", strings.Join(c.Argv, " "))
+			}
+		}()
+	}
+	if len(m.OutboundConnects) > 0 {
+		defer func() {
+			fmt.Printf("\noutbound connects:\n")
+			for _, c := range m.OutboundConnects {
+				tag := ""
+				if c.DNS {
+					tag = "  (DNS)"
+				}
+				if c.Family == "unix" {
+					fmt.Printf("  unix:%s%s\n", c.Addr, tag)
+				} else {
+					fmt.Printf("  %s://%s:%d%s\n", c.Family, c.Addr, c.Port, tag)
+				}
+			}
+		}()
+	}
+	if len(m.NewListeners) > 0 {
+		defer func() {
+			fmt.Printf("\nnew listeners:\n")
+			for _, l := range m.NewListeners {
+				if l.Proto == "unix" {
+					fmt.Printf("  unix:%s\n", l.Addr)
+				} else {
+					fmt.Printf("  %s://%s:%d\n", l.Proto, l.Addr, l.Port)
+				}
+			}
+		}()
+	}
+	if len(m.SpawnedDaemons) > 0 {
+		defer func() {
+			fmt.Printf("\nspawned daemons (still running):\n")
+			for _, d := range m.SpawnedDaemons {
+				fmt.Printf("  pid=%d %s\n", d.PID, d.Cmdline)
+			}
+		}()
+	}
 	fmt.Fprintf(w, "name\t%s\n", m.Name)
 	src := m.Source
 	if src == "" {

@@ -103,6 +103,86 @@ first.
   fure drift --all --json | jq '.[].new[]'
   ```
 
+## Beyond-filesystem observability
+
+fure records more than just files. These signals are captured during
+install and surfaced on `fure show <name>` + again at uninstall time:
+
+- **Side-effect invocations with argv.** Every call to a state-changing
+  binary (`iptables`, `systemctl`, `modprobe`, `useradd`, `nft`, …) is
+  recorded *with its full argv*. "iptables×1" tells you nothing;
+  "iptables -A INPUT -p tcp --dport 6379 -j ACCEPT" tells you exactly
+  what to undo.
+- **Outbound connects.** Every `connect(2)` the install made —
+  destination IP and port, flagged as `DNS` when it's port 53 or 853.
+  Dedup'd. Useful when you want to know what the installer actually
+  phoned home to.
+- **New kernel modules.** Pre/post diff of `/proc/modules`.
+- **New users and groups.** Pre/post diff of `/etc/passwd` and
+  `/etc/group`. The modified file is already tracked, but having the
+  names called out explicitly beats grepping the diff.
+- **New listening sockets.** Pre/post diff of `/proc/net/{tcp,udp,unix}`
+  catches daemons the install spawned that opened a port — even when
+  the daemon used io_uring and the tracer missed it.
+- **Spawned daemons.** Any process still alive after the install
+  exited, reparented to init (ppid=1), whose cmdline references a
+  file fure created. These keep running after `fure uninstall`;
+  fure tells you which ones so you can `kill` them if you mean to.
+- **File capabilities.** Every CREATED executable scanned for
+  `security.capability` xattr. `setcap` grants privilege beyond
+  setuid and routinely escapes notice.
+
+Example (from a sample install):
+
+```
+fure: install also invoked: systemctl×1, iptables×1 — uninstall won't reverse these
+fure: install dialed 2 unique destination(s); see 'fure show e' for the list
+
+$ fure show e | tail -8
+...
+side-effect invocations recorded:
+  systemctl --version
+  iptables --version
+
+outbound connects:
+  inet6://fe80:0:0:0:0:0:0:1:53  (DNS)
+  unix:/var/run/nscd/socket
+```
+
+## Sandboxed installs: `fure sandbox`
+
+A persistent isolation layer for scripts you want to **run** without
+them touching the host. Think Flatpak for `curl | bash`:
+
+```bash
+fure sandbox install bun https://bun.sh/install --entry /root/.bun/bin/bun
+fure sandbox run bun --version                 # runs inside the sandbox
+fure sandbox run bun install react             # state persists across runs
+fure sandbox list
+fure sandbox uninstall bun                     # drop everything in one rm
+```
+
+What the sandbox gives the install:
+
+- **Isolated $HOME** at `/root` inside, backed by
+  `$FURE_HOME/sandboxes/<name>/home` — survives across runs.
+- **Fixed prefix** at `/opt/<name>` (exported as `$FURE_PREFIX`) —
+  stable mount point for installers that honor a prefix env var.
+- **Read-only host** for /usr, /etc, /bin, /lib* — scripts can
+  execute system tools but can't modify them.
+- **Isolated network** by default (`--net=none`), or `--net=share`
+  to join the host network namespace.
+- **Isolated /tmp, /run, /var** (tmpfs, discarded on sandbox exit).
+
+Honest limit: installers that insist on writing to `/usr/local` or
+`/etc` without a prefix/HOME env-var opt-out will fail with EPERM.
+The host's system dirs are mounted read-only, and unprivileged user
+namespaces can't DAC-override files whose owner uid isn't mapped.
+The common curl|bash tools (`bun`, `rustup`, `uv`, `deno`, `nvm`,
+`mise`, `pipx`, `pnpm`) all respect prefix env vars and work fine.
+
+Requires `bubblewrap` (`apt install bubblewrap`).
+
 ## Observability into what fure can't reverse
 
 An honest tracer should tell you about the things it **can't** fix as

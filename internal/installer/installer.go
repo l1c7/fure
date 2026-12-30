@@ -24,6 +24,7 @@ import (
 	"github.com/l1c7/fure/internal/paths"
 	"github.com/l1c7/fure/internal/pkgowner"
 	"github.com/l1c7/fure/internal/prescan"
+	"github.com/l1c7/fure/internal/sysobs"
 	"github.com/l1c7/fure/internal/tracker"
 	"github.com/l1c7/fure/internal/uninstaller"
 	"github.com/l1c7/fure/internal/util"
@@ -307,6 +308,15 @@ func Install(opts Options) error {
 	} else {
 		fmt.Fprintf(opts.Stdout, "fure: running %s %s (tracking enabled)\n", shell, scriptPath)
 	}
+
+	// Pre-install system snapshot: listeners, kernel modules, user/group
+	// lists, and the current pid set. Diffed against a post-install
+	// snapshot to catch state changes the tracer can't see per-syscall
+	// (daemons opened via io_uring, modules loaded by modprobe through
+	// kernel-side allocation, users added by a subprocess we didn't
+	// catch argv for, etc.).
+	preSys := sysobs.Take()
+
 	res, err := tracker.Run(tracker.Options{
 		Command: []string{shell, scriptPath},
 		Stdout:  opts.Stdout,
@@ -324,16 +334,50 @@ func Install(opts Options) error {
 		return fmt.Errorf("install: interrupted (%v)", ctx.Err())
 	}
 
+	// Post-install snapshot + diff. Daemon detection uses the set of
+	// paths the install created so we only flag processes whose cmdline
+	// actually references something fure dropped.
+	postSys := sysobs.Take()
+	newListeners, newModules, newUsers, newGroups := sysobs.Diff(preSys, postSys)
+	ownedPaths := map[string]bool{}
+	for _, f := range res.Files {
+		if f.Op == manifest.Created && !f.IsDir {
+			ownedPaths[f.Path] = true
+		}
+	}
+	daemons := sysobs.SpawnedDaemons(preSys, ownedPaths)
+	// File capabilities: scan every CREATED executable for the xattr.
+	var capCandidates []string
+	for _, f := range res.Files {
+		if f.Op != manifest.Created || f.IsDir || f.IsLink {
+			continue
+		}
+		// Mode is stored as octal string "0755"; cheap to check the
+		// x bits rather than parse.
+		if strings.ContainsAny(f.Mode, "1357") {
+			capCandidates = append(capCandidates, f.Path)
+		}
+	}
+	fileCaps := sysobs.FileCapabilities(capCandidates)
+
 	m := &manifest.Manifest{
-		Name:          opts.Name,
-		Source:        opts.URL,
-		InstalledAt:   time.Now().UTC(),
-		ScriptSHA256:  scriptHash,
-		InstallFailed: res.ExitErr != nil,
-		IoUringSeen:   res.IoUringSeen,
-		EvadedChecks:  res.EvadedChecks,
-		SideEffects:   res.SideEffects,
-		Files:         res.Files,
+		Name:             opts.Name,
+		Source:           opts.URL,
+		InstalledAt:      time.Now().UTC(),
+		ScriptSHA256:     scriptHash,
+		InstallFailed:    res.ExitErr != nil,
+		IoUringSeen:      res.IoUringSeen,
+		EvadedChecks:     res.EvadedChecks,
+		SideEffects:      res.SideEffects,
+		SideEffectCalls:  res.SideEffectCalls,
+		NewListeners:     newListeners,
+		OutboundConnects: res.OutboundConnects,
+		NewModules:       newModules,
+		NewUsers:         newUsers,
+		NewGroups:        newGroups,
+		SpawnedDaemons:   daemons,
+		FileCapabilities: fileCaps,
+		Files:            res.Files,
 	}
 
 	// Surface the signals immediately — the user should hear about io_uring
@@ -351,6 +395,41 @@ func Install(opts Options) error {
 			parts = append(parts, fmt.Sprintf("%s×%d", b, n))
 		}
 		fmt.Fprintf(opts.Stdout, "fure: install also invoked: %s — uninstall won't reverse these\n", strings.Join(parts, ", "))
+	}
+	if len(newListeners) > 0 {
+		var parts []string
+		for _, l := range newListeners {
+			if l.Proto == "unix" {
+				parts = append(parts, fmt.Sprintf("unix:%s", l.Addr))
+			} else {
+				parts = append(parts, fmt.Sprintf("%s://%s:%d", l.Proto, l.Addr, l.Port))
+			}
+		}
+		fmt.Fprintf(opts.Stdout, "fure: new listener(s): %s\n", strings.Join(parts, ", "))
+	}
+	if len(newModules) > 0 {
+		fmt.Fprintf(opts.Stdout, "fure: kernel module(s) loaded: %s\n", strings.Join(newModules, ", "))
+	}
+	if len(newUsers) > 0 {
+		fmt.Fprintf(opts.Stdout, "fure: new user(s): %s\n", strings.Join(newUsers, ", "))
+	}
+	if len(newGroups) > 0 {
+		fmt.Fprintf(opts.Stdout, "fure: new group(s): %s\n", strings.Join(newGroups, ", "))
+	}
+	if len(daemons) > 0 {
+		fmt.Fprintf(opts.Stdout, "fure: %d daemon(s) spawned by the install are still running:\n", len(daemons))
+		for _, d := range daemons {
+			fmt.Fprintf(opts.Stdout, "  pid=%d %s\n", d.PID, abbrevN(d.Cmdline, 120))
+		}
+	}
+	if len(fileCaps) > 0 {
+		fmt.Fprintf(opts.Stdout, "fure: %d file(s) carry Linux capabilities (setcap):\n", len(fileCaps))
+		for p, v := range fileCaps {
+			fmt.Fprintf(opts.Stdout, "  %s  security.capability=%s\n", p, v)
+		}
+	}
+	if n := len(res.OutboundConnects); n > 0 {
+		fmt.Fprintf(opts.Stdout, "fure: install dialed %d unique destination(s); see `fure show %s` for the list\n", n, opts.Name)
 	}
 
 	// Detect files that another package manager already owns. For a
@@ -658,6 +737,14 @@ func confirm(r io.Reader, w io.Writer, prompt string) bool {
 	}
 	c := buf[0]
 	return c == 'y' || c == 'Y'
+}
+
+// abbrevN trims s to at most n bytes, adding an ellipsis when truncated.
+func abbrevN(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n-1] + "…"
 }
 
 // annotateExternalOwners stamps m.Files[].ExternalOwner for files that

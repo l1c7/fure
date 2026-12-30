@@ -88,7 +88,73 @@ type Manifest struct {
 	IoUringSeen  bool           `json:"io_uring_seen,omitempty"`
 	EvadedChecks []string       `json:"evaded_checks,omitempty"`
 	SideEffects  map[string]int `json:"side_effects,omitempty"`
-	Files        []File         `json:"files"`
+	// SideEffectCalls is the detailed per-invocation record of state-changing
+	// binaries the install ran: binary name plus its argv. Kept alongside the
+	// counts map (which old manifests have but no argv) so `fure show` can
+	// print the actual commands — knowing `iptables -A INPUT -p tcp --dport
+	// 6379 -j ACCEPT` is more useful than "iptables×1".
+	SideEffectCalls []SideEffectCall `json:"side_effect_calls,omitempty"`
+	// NewListeners are TCP/UDP/Unix sockets that appeared in /proc/net
+	// between pre-install and post-install snapshots. Captured by the
+	// installer (not the tracer) because /proc/net is a cheap post-op diff
+	// and a daemon the install spawns reports its sockets there regardless
+	// of what syscalls it made.
+	NewListeners []Listener `json:"new_listeners,omitempty"`
+	// OutboundConnects are destinations the install dialed. Captured from
+	// the tracer's connect(2) hook; deduplicated.
+	OutboundConnects []OutboundConnect `json:"outbound_connects,omitempty"`
+	// NewModules lists kernel modules that appeared in /proc/modules between
+	// pre and post snapshots.
+	NewModules []string `json:"new_modules,omitempty"`
+	// NewUsers / NewGroups are line-set diffs of /etc/passwd and /etc/group
+	// (just the names, not the whole entry). An empty slice means no change.
+	NewUsers  []string `json:"new_users,omitempty"`
+	NewGroups []string `json:"new_groups,omitempty"`
+	// SpawnedDaemons are processes still alive after the install exited,
+	// reparented to init, whose cmdline references a file the install
+	// created. These keep running and will hold state fure's uninstall
+	// can't reverse by itself.
+	SpawnedDaemons []Daemon `json:"spawned_daemons,omitempty"`
+	// FileCapabilities is `path -> hex(security.capability)` for every
+	// CREATED executable that got `setcap`'d during install. These grant
+	// elevated privileges beyond setuid and are often missed.
+	FileCapabilities map[string]string `json:"file_capabilities,omitempty"`
+	Files            []File            `json:"files"`
+}
+
+// SideEffectCall is one invocation of a state-changing binary during
+// install (modprobe, iptables, systemctl, ...). Argv is capped: at most
+// 16 args, each at most 256 bytes.
+type SideEffectCall struct {
+	Name string   `json:"name"`
+	Argv []string `json:"argv"`
+}
+
+// Listener describes a socket that newly appeared during install. Proto
+// is one of tcp/tcp6/udp/udp6/unix. For AF_UNIX, Addr is the socket path
+// and Port is 0.
+type Listener struct {
+	Proto string `json:"proto"`
+	Addr  string `json:"addr"`
+	Port  int    `json:"port,omitempty"`
+}
+
+// OutboundConnect is one destination the install dialed. DNS is set
+// when the port matches the resolver (53/853). Family is inet/inet6/unix.
+type OutboundConnect struct {
+	Family string `json:"family"`
+	Addr   string `json:"addr"`
+	Port   int    `json:"port,omitempty"`
+	DNS    bool   `json:"dns,omitempty"`
+}
+
+// Daemon describes a process spawned by the install that outlived it:
+// still running, reparented to init, cmdline references a file the
+// install created.
+type Daemon struct {
+	PID     int    `json:"pid"`
+	Comm    string `json:"comm,omitempty"`
+	Cmdline string `json:"cmdline"`
 }
 
 func (m *Manifest) Write() error {

@@ -396,6 +396,37 @@ func Uninstall(opts Options) (*Report, error) {
 			fmt.Fprintf(opts.Stdout, "  %s (invoked %d time(s))\n", binName, n)
 		}
 	}
+	if len(m.NewUsers) > 0 {
+		fmt.Fprintf(opts.Stdout, "users added during install, kept in place: %s\n", strings.Join(m.NewUsers, ", "))
+	}
+	if len(m.NewGroups) > 0 {
+		fmt.Fprintf(opts.Stdout, "groups added during install, kept in place: %s\n", strings.Join(m.NewGroups, ", "))
+	}
+	if len(m.NewModules) > 0 {
+		fmt.Fprintf(opts.Stdout, "kernel modules loaded during install, still in kernel: %s\n", strings.Join(m.NewModules, ", "))
+	}
+	if len(m.NewListeners) > 0 {
+		fmt.Fprintf(opts.Stdout, "sockets that newly listened during install (may still be bound by surviving daemons):\n")
+		for _, l := range m.NewListeners {
+			if l.Proto == "unix" {
+				fmt.Fprintf(opts.Stdout, "  unix:%s\n", l.Addr)
+			} else {
+				fmt.Fprintf(opts.Stdout, "  %s://%s:%d\n", l.Proto, l.Addr, l.Port)
+			}
+		}
+	}
+	if len(m.SpawnedDaemons) > 0 {
+		fmt.Fprintf(opts.Stdout, "daemons the install spawned (fure did NOT kill them):\n")
+		for _, d := range m.SpawnedDaemons {
+			fmt.Fprintf(opts.Stdout, "  pid=%d %s\n", d.PID, d.Cmdline)
+		}
+	}
+	if len(m.FileCapabilities) > 0 {
+		fmt.Fprintf(opts.Stdout, "files that had Linux capabilities set (already deleted if CREATED; listed for audit):\n")
+		for p, v := range m.FileCapabilities {
+			fmt.Fprintf(opts.Stdout, "  %s  cap=%s\n", p, v)
+		}
+	}
 	if m.IoUringSeen {
 		fmt.Fprintln(opts.Stdout, "note: this install used io_uring — file ops through the ring were never tracked and are NOT in the list above.")
 	}

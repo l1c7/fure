@@ -42,6 +42,12 @@ func PackagesDir() string           { return filepath.Join(DataDir(), "packages"
 func PackageDir(name string) string { return filepath.Join(PackagesDir(), name) }
 func IndexFile() string             { return filepath.Join(DataDir(), "index.json") }
 
+// SandboxesDir is the parent of per-package persistent overlay dirs used
+// by `fure install --sandbox` and `fure run`. Each sandbox is a self-
+// contained tree under SandboxesDir()/<name>.
+func SandboxesDir() string          { return filepath.Join(DataDir(), "sandboxes") }
+func SandboxDir(name string) string { return filepath.Join(SandboxesDir(), name) }
+
 func EnsureLayout() error {
 	return os.MkdirAll(PackagesDir(), 0o755)
 }

@@ -44,6 +44,11 @@ const (
 	sysIoUringSetup = 425
 	sysIoUringEnter = 426
 
+	// sysConnect — we don't intercept it, but recording the destination
+	// gives the user visibility into what the install reached out to
+	// (package mirrors, telemetry, DNS, …).
+	sysConnect = 42
+
 	atFDCWD = -100
 )
 

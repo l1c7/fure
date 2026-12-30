@@ -67,9 +67,11 @@ type Result struct {
 	// Signals the tracer picked up outside the file-op pipeline. Propagated
 	// through tracker.Result to the installer, which stamps them on the
 	// manifest's warnings/side-effects fields.
-	IoUringSeen  bool
-	EvadedChecks []string
-	SideEffects  map[string]int
+	IoUringSeen      bool
+	EvadedChecks     []string
+	SideEffects      map[string]int
+	SideEffectCalls  []manifest.SideEffectCall
+	OutboundConnects []manifest.OutboundConnect
 }
 
 type op string
@@ -319,6 +321,25 @@ func Run(opts Options, backupDir string) (*Result, error) {
 			result.SideEffects[k] = v
 		}
 	}
+	if len(st.sideEffectCalls) > 0 {
+		result.SideEffectCalls = append([]manifest.SideEffectCall(nil), st.sideEffectCalls...)
+	}
+	if len(st.outboundConnects) > 0 {
+		out := make([]manifest.OutboundConnect, 0, len(st.outboundConnects))
+		for _, c := range st.outboundConnects {
+			out = append(out, c)
+		}
+		sort.Slice(out, func(i, j int) bool {
+			if out[i].Family != out[j].Family {
+				return out[i].Family < out[j].Family
+			}
+			if out[i].Addr != out[j].Addr {
+				return out[i].Addr < out[j].Addr
+			}
+			return out[i].Port < out[j].Port
+		})
+		result.OutboundConnects = out
+	}
 	return result, nil
 }
 
@@ -338,9 +359,11 @@ type state struct {
 	// signals collected across the whole trace, surfaced in the manifest
 	// so uninstall can warn the user that what fure recorded is less than
 	// what actually happened.
-	ioUringSeen  bool              // installer set up an io_uring; fs ops via the ring are invisible
-	evadedChecks []string          // paths like /proc/self/status the installer peeked at
-	sideEffects  map[string]int    // state-changing binaries invoked (modprobe, iptables, ...) with call count
+	ioUringSeen      bool                      // installer set up an io_uring; fs ops via the ring are invisible
+	evadedChecks     []string                  // paths like /proc/self/status the installer peeked at
+	sideEffects      map[string]int            // state-changing binaries invoked with call count
+	sideEffectCalls  []manifest.SideEffectCall // the same binaries, with argv recorded
+	outboundConnects map[string]manifest.OutboundConnect // dedupe: "family|addr|port"
 }
 
 // maxBackupBytes mirrors tracker.maxBackupBytes; kept local to avoid a
@@ -509,11 +532,24 @@ func entrySyscall(st *state, t *tracee, r *regs) {
 		} else {
 			argvPtr = argAt(r, 1)
 		}
-		// Only care about the binary name, which argv[0] is a fine
-		// proxy for (and much cheaper than resolving the exe path).
-		if argv0 := peekArgv0(t.pid, uintptr(argvPtr)); argv0 != "" {
-			if name := sideEffectBinary(argv0); name != "" {
-				noteSideEffect(st, name)
+		// Read the whole argv (bounded) so we can record the invocation
+		// as it was actually called — "iptables -A INPUT -p tcp --dport
+		// 6379 -j ACCEPT" is a different story than "iptables×1".
+		argv := peekArgv(t.pid, uintptr(argvPtr))
+		if len(argv) == 0 {
+			return
+		}
+		if name := sideEffectBinary(argv[0]); name != "" {
+			noteSideEffect(st, name)
+			noteSideEffectCall(st, name, argv)
+		}
+	case sysConnect:
+		// arg1: struct sockaddr *; arg2: socklen_t
+		sa := uintptr(argAt(r, 1))
+		slen := int(argAt(r, 2))
+		if sa != 0 && slen >= 2 && slen <= 128 {
+			if c := readSockaddr(t.pid, sa, slen); c.Family != "" {
+				noteOutboundConnect(st, c)
 			}
 		}
 	case sysCreat:
@@ -890,26 +926,137 @@ func copyFile(src, dst string) error {
 	return os.Rename(tmp, dst)
 }
 
-// peekArgv0 reads argv[0] from a tracee at argvPtr (a char **).
-// Returns "" on any error (tracee memory not readable, null argv).
-func peekArgv0(pid int, argvPtr uintptr) string {
+// peekArgv reads argv from a tracee at argvPtr (a char **), returning at
+// most 16 strings each at most 256 bytes. The caps are deliberate — an
+// installer with a pathological argv shouldn't be able to make us slurp
+// unbounded memory. Returns nil on any error (tracee memory not readable,
+// null argv).
+func peekArgv(pid int, argvPtr uintptr) []string {
 	if argvPtr == 0 {
+		return nil
+	}
+	const maxArgs, maxArgLen = 16, 256
+	var out []string
+	for i := 0; i < maxArgs; i++ {
+		word := make([]byte, 8)
+		n, err := syscall.PtracePeekData(pid, argvPtr+uintptr(i*8), word)
+		if err != nil || n < 8 {
+			break
+		}
+		var ptr uintptr
+		for j := 7; j >= 0; j-- {
+			ptr = (ptr << 8) | uintptr(word[j])
+		}
+		if ptr == 0 {
+			break // NULL terminator
+		}
+		s := peekStringN(pid, ptr, maxArgLen)
+		out = append(out, s)
+	}
+	return out
+}
+
+// peekStringN reads a NUL-terminated string from the tracee at addr, up
+// to n bytes. Caller of peekArgv uses this to cap each argv element.
+func peekStringN(pid int, addr uintptr, n int) string {
+	if addr == 0 || n <= 0 {
 		return ""
 	}
-	word := make([]byte, 8)
-	n, err := syscall.PtracePeekData(pid, argvPtr, word)
-	if err != nil || n < 8 {
+	var buf []byte
+	for i := 0; i < n; i += 8 {
+		word := make([]byte, 8)
+		m, err := syscall.PtracePeekData(pid, addr+uintptr(i), word)
+		if err != nil || m == 0 {
+			break
+		}
+		for _, b := range word[:m] {
+			if b == 0 || len(buf) >= n {
+				return string(buf)
+			}
+			buf = append(buf, b)
+		}
+	}
+	return string(buf)
+}
+
+// readSockaddr reads a struct sockaddr from the tracee and turns it into
+// a manifest.OutboundConnect. Supports AF_INET (2), AF_INET6 (10), and
+// AF_UNIX (1). Returns a zero-value connect on anything else or on a
+// malformed read.
+func readSockaddr(pid int, addr uintptr, length int) manifest.OutboundConnect {
+	if length > 128 {
+		length = 128
+	}
+	buf := make([]byte, length)
+	// Chunked 8-byte reads so a short address doesn't straddle a page.
+	for i := 0; i < length; i += 8 {
+		word := make([]byte, 8)
+		m, err := syscall.PtracePeekData(pid, addr+uintptr(i), word)
+		if err != nil || m == 0 {
+			return manifest.OutboundConnect{}
+		}
+		copy(buf[i:], word[:m])
+	}
+	if len(buf) < 2 {
+		return manifest.OutboundConnect{}
+	}
+	// sa_family_t is 16-bit on Linux; little-endian on amd64.
+	fam := uint16(buf[0]) | uint16(buf[1])<<8
+	switch fam {
+	case 2: // AF_INET
+		if len(buf) < 8 {
+			return manifest.OutboundConnect{}
+		}
+		port := int(buf[2])<<8 | int(buf[3]) // big-endian in the wire
+		ip := fmt.Sprintf("%d.%d.%d.%d", buf[4], buf[5], buf[6], buf[7])
+		return manifest.OutboundConnect{
+			Family: "inet", Addr: ip, Port: port,
+			DNS: port == 53 || port == 853,
+		}
+	case 10: // AF_INET6
+		if len(buf) < 28 {
+			return manifest.OutboundConnect{}
+		}
+		port := int(buf[2])<<8 | int(buf[3])
+		ip := buf[8:24]
+		// Compact canonical form; full would be fine but busy.
+		addrStr := net6String(ip)
+		return manifest.OutboundConnect{
+			Family: "inet6", Addr: addrStr, Port: port,
+			DNS: port == 53 || port == 853,
+		}
+	case 1: // AF_UNIX
+		if len(buf) < 3 {
+			return manifest.OutboundConnect{}
+		}
+		raw := buf[2:]
+		// Trim NULs. abstract-socket paths start with a NUL; show "@name".
+		if len(raw) > 0 && raw[0] == 0 {
+			rest := raw[1:]
+			if i := strings.IndexByte(string(rest), 0); i >= 0 {
+				rest = rest[:i]
+			}
+			return manifest.OutboundConnect{Family: "unix", Addr: "@" + string(rest)}
+		}
+		if i := strings.IndexByte(string(raw), 0); i >= 0 {
+			raw = raw[:i]
+		}
+		return manifest.OutboundConnect{Family: "unix", Addr: string(raw)}
+	}
+	return manifest.OutboundConnect{}
+}
+
+// net6String formats a 16-byte IPv6 address as colon-separated groups.
+// No ::-compression — the output is a stable, easy-to-grep form.
+func net6String(ip []byte) string {
+	if len(ip) < 16 {
 		return ""
 	}
-	// Little-endian 64-bit pointer.
-	var ptr uintptr
-	for i := 7; i >= 0; i-- {
-		ptr = (ptr << 8) | uintptr(word[i])
+	parts := make([]string, 8)
+	for i := 0; i < 8; i++ {
+		parts[i] = fmt.Sprintf("%x", uint16(ip[i*2])<<8|uint16(ip[i*2+1]))
 	}
-	if ptr == 0 {
-		return ""
-	}
-	return peekString(pid, ptr)
+	return strings.Join(parts, ":")
 }
 
 // isTracerProbe matches paths an installer reads to detect ptrace.
@@ -983,4 +1130,38 @@ func noteSideEffect(st *state, name string) {
 	}
 	st.sideEffects[name]++
 	st.mu.Unlock()
+}
+
+// noteSideEffectCall records (name, argv) as one row of the detailed call
+// log. We keep up to 64 calls in total to avoid runaway memory from an
+// install that fires iptables in a hot loop.
+func noteSideEffectCall(st *state, name string, argv []string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if len(st.sideEffectCalls) >= 64 {
+		return
+	}
+	// Copy argv so we're not holding onto the caller's slice.
+	a := make([]string, len(argv))
+	copy(a, argv)
+	st.sideEffectCalls = append(st.sideEffectCalls, manifest.SideEffectCall{
+		Name: name, Argv: a,
+	})
+}
+
+// noteOutboundConnect records a connect(2) destination, deduped by
+// (family, addr, port). Holds up to 128 unique dests.
+func noteOutboundConnect(st *state, c manifest.OutboundConnect) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.outboundConnects == nil {
+		st.outboundConnects = map[string]manifest.OutboundConnect{}
+	}
+	if len(st.outboundConnects) >= 128 {
+		return
+	}
+	key := fmt.Sprintf("%s|%s|%d", c.Family, c.Addr, c.Port)
+	if _, ok := st.outboundConnects[key]; !ok {
+		st.outboundConnects[key] = c
+	}
 }

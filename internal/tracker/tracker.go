@@ -57,12 +57,14 @@ func runPtrace(opts Options, backupDir string) (*Result, error) {
 		return nil, err
 	}
 	return &Result{
-		Files:        res.Files,
-		BackupDir:    res.BackupDir,
-		ExitErr:      res.ExitErr,
-		IoUringSeen:  res.IoUringSeen,
-		EvadedChecks: res.EvadedChecks,
-		SideEffects:  res.SideEffects,
+		Files:            res.Files,
+		BackupDir:        res.BackupDir,
+		ExitErr:          res.ExitErr,
+		IoUringSeen:      res.IoUringSeen,
+		EvadedChecks:     res.EvadedChecks,
+		SideEffects:      res.SideEffects,
+		SideEffectCalls:  res.SideEffectCalls,
+		OutboundConnects: res.OutboundConnects,
 	}, nil
 }
 
@@ -135,9 +137,11 @@ type Result struct {
 	// Non-filesystem observations from ptracer. The strace path leaves
 	// them empty — strace sees these too but we don't currently parse
 	// them out of the log (left as a TODO for the strace fallback).
-	IoUringSeen  bool
-	EvadedChecks []string
-	SideEffects  map[string]int
+	IoUringSeen      bool
+	EvadedChecks     []string
+	SideEffects      map[string]int
+	SideEffectCalls  []manifest.SideEffectCall
+	OutboundConnects []manifest.OutboundConnect
 }
 
 func Run(opts Options, backupDir string) (*Result, error) {
