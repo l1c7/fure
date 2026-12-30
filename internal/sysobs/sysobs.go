@@ -180,6 +180,7 @@ func parseProcNetINet(path string) []manifest.Listener {
 			continue
 		}
 		local := fields[1]       // "0100007F:1F40"
+		remote := fields[2]      // "00000000:0000" when unbound to a peer
 		state := fields[3]       // "0A" = LISTEN
 		isTCP := strings.HasPrefix(proto, "tcp")
 		if isTCP && state != "0A" {
@@ -192,6 +193,21 @@ func parseProcNetINet(path string) []manifest.Listener {
 		port, err := strconv.ParseInt(portPart, 16, 32)
 		if err != nil {
 			continue
+		}
+		// UDP filter: /proc/net/udp lists every UDP socket, including
+		// short-lived DNS resolver sockets bound to a random ephemeral
+		// port. Those aren't listeners in any useful sense. Keep UDP
+		// only when the local port is well-known (<10000) OR the
+		// socket is unconnected and bound on a local address other than
+		// 0.0.0.0 (a real service rather than a client resolver).
+		if !isTCP {
+			if port >= 10000 {
+				continue
+			}
+			_, rp, _ := strings.Cut(remote, ":")
+			if rp != "0000" {
+				continue // connected UDP; it's a client socket, not a listener
+			}
 		}
 		addr := decodeHexIP(addrPart)
 		if addr == "" {

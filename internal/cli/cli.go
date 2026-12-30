@@ -220,25 +220,59 @@ func cmdSandboxInstall(args []string) error {
 }
 
 func cmdSandboxRun(args []string) error {
-	positionals, flags := splitPositionalFlags(args, map[string]bool{
-		"--entry": true, "-entry": true,
-		"--net": true, "-net": true,
-	})
-	fs := flag.NewFlagSet("sandbox run", flag.ContinueOnError)
-	entry := fs.String("entry", "", "override the recorded entry point")
-	net := fs.String("net", "", "override net policy: none | share")
-	if err := fs.Parse(flags); err != nil {
-		return err
+	// sandbox run's args have two populations: fure's own
+	// (--entry, --net), and the sandboxed program's. A `--` separator
+	// ends fure's parsing and everything after flows through verbatim.
+	// Without `--` we stop at the first positional and treat the rest
+	// as pass-through — so `sandbox run uv --version` passes --version
+	// to uv rather than confusing fure's flag.FlagSet.
+	var entry, net, name string
+	var passThrough []string
+	i := 0
+	for i < len(args) {
+		a := args[i]
+		switch {
+		case a == "--":
+			passThrough = args[i+1:]
+			i = len(args)
+		case a == "--entry" || a == "-entry":
+			if i+1 >= len(args) {
+				return errors.New("sandbox run: --entry needs a value")
+			}
+			entry = args[i+1]
+			i += 2
+		case strings.HasPrefix(a, "--entry=") || strings.HasPrefix(a, "-entry="):
+			_, v, _ := strings.Cut(a, "=")
+			entry = v
+			i++
+		case a == "--net" || a == "-net":
+			if i+1 >= len(args) {
+				return errors.New("sandbox run: --net needs a value")
+			}
+			net = args[i+1]
+			i += 2
+		case strings.HasPrefix(a, "--net=") || strings.HasPrefix(a, "-net="):
+			_, v, _ := strings.Cut(a, "=")
+			net = v
+			i++
+		default:
+			if name == "" {
+				name = a
+				i++
+			} else {
+				passThrough = args[i:]
+				i = len(args)
+			}
+		}
 	}
-	if len(positionals) == 0 {
+	if name == "" {
 		return errors.New("sandbox run: missing <name>")
 	}
-	name := positionals[0]
 	return sandbox.Run(sandbox.RunOpts{
 		Name:   name,
-		Entry:  *entry,
-		Net:    *net,
-		Args:   positionals[1:],
+		Entry:  entry,
+		Net:    net,
+		Args:   passThrough,
 		Stdin:  os.Stdin,
 		Stdout: os.Stdout,
 		Stderr: os.Stderr,
