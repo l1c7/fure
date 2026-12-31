@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/l1c7/fure/internal/paths"
+	"github.com/l1c7/fure/internal/util"
 )
 
 type FileOp string
@@ -76,7 +77,7 @@ type Manifest struct {
 	// InstallFailed is true when the install script exited non-zero. The
 	// manifest is still written (so the partial install can be cleaned up)
 	// but `list` surfaces the state and uninstall prints a warning.
-	InstallFailed bool   `json:"install_failed,omitempty"`
+	InstallFailed bool `json:"install_failed,omitempty"`
 	// IoUringSeen, EvadedChecks, SideEffects are tracer signals surfaced
 	// at manifest-write so uninstall can tell the user what fure did NOT
 	// capture. IoUringSeen → fs ops via io_uring were invisible to the
@@ -110,10 +111,16 @@ type Manifest struct {
 	// (just the names, not the whole entry). An empty slice means no change.
 	NewUsers  []string `json:"new_users,omitempty"`
 	NewGroups []string `json:"new_groups,omitempty"`
-	// SpawnedDaemons are processes still alive after the install exited,
-	// reparented to init, whose cmdline references a file the install
-	// created. These keep running and will hold state fure's uninstall
-	// can't reverse by itself.
+	// TrackingIncomplete is true when the install script exited while
+	// traced descendants were still running. fure stops tracing them at
+	// that point so the install can return promptly; anything they do
+	// afterward is not in Files. Treat Files as a lower bound.
+	TrackingIncomplete bool `json:"tracking_incomplete,omitempty"`
+	// SpawnedDaemons are processes that were running when the install
+	// script exited (from the tracer) or that the post-install /proc diff
+	// found with a cmdline referencing an owned path. They may exit later;
+	// use Daemon.Alive to tell whether a recorded PID is still that same
+	// process. fure does not kill them on uninstall.
 	SpawnedDaemons []Daemon `json:"spawned_daemons,omitempty"`
 	// FileCapabilities is `path -> hex(security.capability)` for every
 	// CREATED executable that got `setcap`'d during install. These grant
@@ -148,13 +155,23 @@ type OutboundConnect struct {
 	DNS    bool   `json:"dns,omitempty"`
 }
 
-// Daemon describes a process spawned by the install that outlived it:
-// still running, reparented to init, cmdline references a file the
-// install created.
+// Daemon describes a process the install left running: either a traced
+// child still alive when the install script exited, or a post-install
+// /proc diff match. StartTime is the kernel start time (field 22 of
+// /proc/<pid>/stat), used to avoid claiming a reused PID is the same
+// process. It is zero in manifests written before liveness tracking.
 type Daemon struct {
-	PID     int    `json:"pid"`
-	Comm    string `json:"comm,omitempty"`
-	Cmdline string `json:"cmdline"`
+	PID       int    `json:"pid"`
+	StartTime uint64 `json:"start_time,omitempty"`
+	Comm      string `json:"comm,omitempty"`
+	Cmdline   string `json:"cmdline"`
+}
+
+// Alive reports whether this exact process (same PID and start time) is
+// still running. Records without a start time return false: liveness is
+// unknown, so callers must not label them "still running".
+func (d Daemon) Alive() bool {
+	return util.ProcessAlive(d.PID, d.StartTime)
 }
 
 func (m *Manifest) Write() error {
@@ -208,11 +225,12 @@ func BackupDir(name string) string {
 // -------------- index --------------
 
 type IndexEntry struct {
-	Name          string    `json:"name"`
-	Source        string    `json:"source,omitempty"`
-	InstalledAt   time.Time `json:"installed_at"`
-	FileCount     int       `json:"file_count"`
-	InstallFailed bool      `json:"install_failed,omitempty"`
+	Name               string    `json:"name"`
+	Source             string    `json:"source,omitempty"`
+	InstalledAt        time.Time `json:"installed_at"`
+	FileCount          int       `json:"file_count"`
+	InstallFailed      bool      `json:"install_failed,omitempty"`
+	TrackingIncomplete bool      `json:"tracking_incomplete,omitempty"`
 }
 
 type Index struct {
@@ -250,11 +268,12 @@ func (i *Index) Save() error {
 
 func (i *Index) Upsert(m *Manifest) {
 	i.Packages[m.Name] = IndexEntry{
-		Name:          m.Name,
-		Source:        m.Source,
-		InstalledAt:   m.InstalledAt,
-		FileCount:     len(m.Files),
-		InstallFailed: m.InstallFailed,
+		Name:               m.Name,
+		Source:             m.Source,
+		InstalledAt:        m.InstalledAt,
+		FileCount:          len(m.Files),
+		InstallFailed:      m.InstallFailed,
+		TrackingIncomplete: m.TrackingIncomplete,
 	}
 }
 

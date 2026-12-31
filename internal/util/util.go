@@ -210,3 +210,73 @@ func ReconcileXattrs(path string, want map[string]string) error {
 	}
 	return first
 }
+
+// procState reads /proc/<pid>/stat and returns the process state and start
+// time (field 22, in clock ticks since boot). The comm field may contain
+// spaces and parentheses, so fields are parsed after the last ')'.
+func procState(pid int) (state byte, startTime uint64, ok bool) {
+	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return 0, 0, false
+	}
+	s := string(data)
+	i := strings.LastIndexByte(s, ')')
+	if i < 0 || i+2 >= len(s) {
+		return 0, 0, false
+	}
+	fields := strings.Fields(s[i+2:])
+	if len(fields) < 20 || len(fields[0]) == 0 {
+		return 0, 0, false
+	}
+	start, err := strconv.ParseUint(fields[19], 10, 64)
+	if err != nil {
+		return 0, 0, false
+	}
+	return fields[0][0], start, true
+}
+
+// ProcStartTime returns the kernel start time for pid, or 0 when the
+// process is gone or /proc is unavailable. Combined with the PID, this
+// distinguishes a still-running recorded process from a later process
+// that happened to reuse the same PID.
+func ProcStartTime(pid int) uint64 {
+	_, start, _ := procState(pid)
+	return start
+}
+
+// ProcComm returns the short comm name for pid.
+func ProcComm(pid int) string {
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/comm")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+// ProcCmdline returns pid's argv joined with spaces.
+func ProcCmdline(pid int) string {
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline")
+	if err != nil {
+		return ""
+	}
+	return strings.ReplaceAll(strings.TrimRight(string(b), "\x00"), "\x00", " ")
+}
+
+// ProcessAlive reports whether pid is still the same process that was
+// recorded with startTime. Zombies count as gone. A zero startTime is
+// treated as unknown, not alive, so stale manifests never produce a
+// false "still running" claim.
+func ProcessAlive(pid int, startTime uint64) bool {
+	if pid <= 0 || startTime == 0 {
+		return false
+	}
+	state, start, ok := procState(pid)
+	if !ok || start != startTime {
+		return false
+	}
+	switch state {
+	case 'Z', 'X', 'x':
+		return false
+	}
+	return true
+}

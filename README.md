@@ -4,8 +4,11 @@
 > just did to your system.
 
 A wrapper around `curl | bash`-style installers. Runs the install script
-under a syscall tracer, records every file it creates or modifies, and
-gives you a clean `uninstall` later.
+under a syscall tracer, records the files it creates or modifies while
+the script and its synchronous children run, and gives you a clean
+`uninstall` later. When tracking has to stop early (io_uring, or a
+daemon still running at script exit), fure says so and marks the
+manifest as a lower bound.
 
 Status: early, x86_64 Linux, works on the installers I've tried. See
 "Known limitations" below before trusting it on anything important.
@@ -165,10 +168,15 @@ install and surfaced on `fure show <name>` + again at uninstall time:
 - **New listening sockets.** Pre/post diff of `/proc/net/{tcp,udp,unix}`
   catches daemons the install spawned that opened a port — even when
   the daemon used io_uring and the tracer missed it.
-- **Spawned daemons.** Any process still alive after the install
-  exited, reparented to init (ppid=1), whose cmdline references a
-  file fure created. These keep running after `fure uninstall`;
-  fure tells you which ones so you can `kill` them if you mean to.
+- **Left-running processes.** When the install script exits while
+  traced children are still alive (daemons, `nohup` jobs, double-forks),
+  fure records each pid, kernel start time, comm, and cmdline, detaches
+  cleanly so the install returns promptly, and marks the manifest
+  `tracking_incomplete`. `fure show` and `fure uninstall` re-check
+  liveness using the start time so a reused PID is never labelled as
+  the old process. These processes keep running after `fure uninstall`;
+  fure tells you which ones are still alive so you can stop them if you
+  mean to.
 - **File capabilities.** Every CREATED executable scanned for
   `security.capability` xattr. `setcap` grants privilege beyond
   setuid and routinely escapes notice.
@@ -251,6 +259,10 @@ and again at uninstall:
   will be incomplete. fure WARNs at install and prints a reminder at
   uninstall so you treat the file list as a lower bound, not a complete
   record.
+- **Daemons left at script exit.** If a traced child is still alive
+  when the install script exits, fure records it, detaches, and marks
+  the manifest `tracking_incomplete`. It warns at install, `show`, and
+  uninstall; treat the file list as a lower bound from that point on.
 - **Tracer-detection probes.** An install that reads `/proc/self/status`
   or `/proc/<pid>/status` is checking whether it's being watched.
   That's not necessarily malicious (some binaries just do it) but it's
@@ -394,16 +406,22 @@ sudo fure uninstall foo
   snapshot still runs at `openat` entry, so backup content is right.
 - **External SIGKILL** on fure (OOM, `kill -9`) can leave a package
   dir behind without an index entry. Run `fure gc` to sweep them.
-- **Daemon-spawning installs** (`setsid`-detached children, `nohup`,
-  double-fork) are handled: at the `setsid(2)` syscall, fure
-  `PTRACE_DETACH`es the tracee so the install can finish instead
-  of blocking on the daemon's lifetime, records the pid + comm +
-  cmdline on `spawned_daemons`, and surfaces them at install time.
-  A daemon that detaches via a different idiom and isn't recognized
-  by the tracer is still picked up by the post-install `/proc`
-  diff (pid reparented to init, cmdline references an owned path).
-  Caveat: `fure uninstall` does NOT kill daemons it recorded — kill
-  them yourself if `fure show <name>` still lists a live PID.
+- **Daemons and background children end tracking at script exit.**
+  fure keeps tracing every child while the install script is alive,
+  including children that call `setsid`, double-fork, or use `nohup`.
+  Synchronous children (`setsid --wait`, `wait`, ordinary foreground
+  commands) therefore stay fully tracked. If the script exits while a
+  traced child is still running, fure records the process and detaches
+  it so the install returns promptly, sets `tracking_incomplete`, and
+  warns at install, `fure show`, and uninstall. Files that child
+  changes after script exit are not tracked and cannot be removed or
+  restored by `fure uninstall`. `fure uninstall` does NOT kill these
+  processes; use the start-time-aware liveness shown by `fure show`.
+  A process the tracer never saw (for example one launched later by a
+  service manager) may still appear via the post-install `/proc` diff
+  if its cmdline references an owned path. The `FURE_USE_STRACE=1`
+  fallback does not have this script-exit handling and still waits for
+  traced descendants.
 - **io_uring is invisible to ptrace.** Modern git (used by some
   installers' clone steps) uses io_uring; fure warns at install
   time, and in that case the file list is a lower bound.

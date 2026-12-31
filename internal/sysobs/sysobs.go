@@ -22,6 +22,7 @@ import (
 	"syscall"
 
 	"github.com/l1c7/fure/internal/manifest"
+	"github.com/l1c7/fure/internal/util"
 )
 
 // Snapshot is the state we capture before and after an install. Diffing
@@ -127,10 +128,15 @@ func SpawnedDaemons(pre Snapshot, ownedPaths map[string]bool) []manifest.Daemon 
 		if !referencesOwned(cmdline, ownedPaths) {
 			continue
 		}
+		start := util.ProcStartTime(pid)
+		if start == 0 {
+			continue // exited between the /proc scan and now
+		}
 		out = append(out, manifest.Daemon{
-			PID:     pid,
-			Comm:    procComm(pid),
-			Cmdline: cmdline,
+			PID:       pid,
+			StartTime: start,
+			Comm:      procComm(pid),
+			Cmdline:   cmdline,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].PID < out[j].PID })
@@ -179,9 +185,9 @@ func parseProcNetINet(path string) []manifest.Listener {
 		if len(fields) < 4 {
 			continue
 		}
-		local := fields[1]       // "0100007F:1F40"
-		remote := fields[2]      // "00000000:0000" when unbound to a peer
-		state := fields[3]       // "0A" = LISTEN
+		local := fields[1]  // "0100007F:1F40"
+		remote := fields[2] // "00000000:0000" when unbound to a peer
+		state := fields[3]  // "0A" = LISTEN
 		isTCP := strings.HasPrefix(proto, "tcp")
 		if isTCP && state != "0A" {
 			continue // only listeners for TCP; established will churn

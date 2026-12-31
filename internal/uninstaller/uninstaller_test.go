@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/l1c7/fure/internal/manifest"
+	"github.com/l1c7/fure/internal/util"
 )
 
 func setupTempHome(t *testing.T) string {
@@ -344,7 +345,7 @@ func TestPlanServiceCleanup(t *testing.T) {
 			{Path: "/lib/systemd/system/bar.service", Op: manifest.Created},
 			{Path: "/etc/udev/rules.d/99-foo.rules", Op: manifest.Created},
 			{Path: "/etc/cron.d/foo", Op: manifest.Created},
-			{Path: "/usr/local/bin/foo", Op: manifest.Created}, // not a service
+			{Path: "/usr/local/bin/foo", Op: manifest.Created},               // not a service
 			{Path: "/etc/systemd/system/foo.service", Op: manifest.Modified}, // modified != removed
 		},
 	}
@@ -444,5 +445,71 @@ func TestRemoveAppendedLines_noTrailingNewline(t *testing.T) {
 	got, _ := os.ReadFile(p)
 	if string(got) != initial {
 		t.Errorf("after revert: %q, want %q", got, initial)
+	}
+}
+
+// TestUninstallIncompleteManifestWarnsAndChecksLiveness ensures a
+// tracking_incomplete manifest is surfaced at uninstall time and that
+// recorded daemons are labelled by actual liveness (start-time aware),
+// not by the mere presence of a PID. The alive entry points at this test
+// process; the dead entry uses an unallocated PID with a made-up start.
+func TestUninstallIncompleteManifestWarnsAndChecksLiveness(t *testing.T) {
+	setupTempHome(t)
+	sb := t.TempDir()
+	file := filepath.Join(sb, "created")
+	newPkg(t, "inc", []manifest.File{{Path: file, Op: manifest.Created, Mode: "0644"}})
+
+	m, err := manifest.Load("inc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	self := os.Getpid()
+	m.TrackingIncomplete = true
+	m.SpawnedDaemons = []manifest.Daemon{
+		{PID: self, StartTime: util.ProcStartTime(self), Cmdline: "test-alive"},
+		{PID: 99999999, StartTime: 1, Cmdline: "test-dead"},
+	}
+	if err := m.Write(); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if _, err := Uninstall(Options{Name: "inc", Stdout: &out, Stderr: &errBuf}); err != nil {
+		t.Fatalf("Uninstall: %v\nstderr: %s", err, errBuf.String())
+	}
+	got := out.String()
+	if !strings.Contains(got, "tracking was incomplete") {
+		t.Errorf("uninstall output missing incomplete-tracking warning:\n%s", got)
+	}
+	if !strings.Contains(got, "test-alive") || !strings.Contains(got, "[still running]") {
+		t.Errorf("alive daemon not labelled still running:\n%s", got)
+	}
+	// The dead entry must be labelled exited, not still running.
+	for _, line := range strings.Split(got, "\n") {
+		if strings.Contains(line, "test-dead") && (strings.Contains(line, "[still running]") || !strings.Contains(line, "[exited]")) {
+			t.Errorf("dead daemon mislabelled: %q", line)
+		}
+	}
+}
+
+func TestUninstallJSONReportsTrackingIncomplete(t *testing.T) {
+	setupTempHome(t)
+	sb := t.TempDir()
+	file := filepath.Join(sb, "created")
+	newPkg(t, "incjson", []manifest.File{{Path: file, Op: manifest.Created, Mode: "0644"}})
+	m, err := manifest.Load("incjson")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.TrackingIncomplete = true
+	if err := m.Write(); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	if _, err := Uninstall(Options{Name: "incjson", JSON: true, Stdout: &out, Stderr: &errBuf}); err != nil {
+		t.Fatalf("Uninstall: %v", err)
+	}
+	if !strings.Contains(out.String(), `"tracking_incomplete":true`) {
+		t.Errorf("JSON output missing tracking_incomplete=true: %s", out.String())
 	}
 }

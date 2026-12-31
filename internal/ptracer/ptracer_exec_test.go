@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -143,13 +144,54 @@ func TestRunRecordsChmod(t *testing.T) {
 	}
 }
 
-// TestRunSetsidDetachesDaemon is the success path for the daemon
-// handling: an install that setsid-detaches a child must return
-// promptly (NOT wait for the daemon to exit), and the manifest must
-// record the daemon on SpawnedDaemons. Regression against the
-// earlier behavior where detached children blocked the tracer
-// loop indefinitely.
-func TestRunSetsidDetachesDaemon(t *testing.T) {
+// TestRunTracksSynchronousSetsidChild is a regression against the
+// "detach at setsid" approach: a synchronous child in a new session
+// (setsid --wait) must remain fully traced. It used to be detached at
+// the setsid syscall, losing every file it created and being listed as
+// a still-running daemon.
+func TestRunTracksSynchronousSetsidChild(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no /bin/sh available")
+	}
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid not available")
+	}
+	work := t.TempDir()
+	backup := t.TempDir()
+	allowTempDir(t, work)
+
+	childFile := filepath.Join(work, "from-child")
+	script := "setsid --wait /bin/sh -c 'echo tracked > " + childFile + "'\n"
+
+	res, err := Run(Options{
+		Command: []string{"/bin/sh", "-c", script},
+		WorkDir: work,
+	}, backup)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.ExitErr != nil {
+		t.Fatalf("ExitErr = %v, want nil", res.ExitErr)
+	}
+	if res.TrackingIncomplete {
+		t.Fatal("TrackingIncomplete = true, want false: setsid --wait is synchronous and was fully traced")
+	}
+	if len(res.SpawnedDaemons) != 0 {
+		t.Fatalf("SpawnedDaemons = %+v, want none for a synchronous setsid --wait child", res.SpawnedDaemons)
+	}
+	if f, ok := findFile(res.Files, childFile); !ok {
+		t.Fatalf("file %s created after setsid was not tracked; files=%+v", childFile, res.Files)
+	} else if f.Op != manifest.Created {
+		t.Errorf("%s Op = %q, want Created", childFile, f.Op)
+	}
+}
+
+// TestRunDaemonOutlivingRootMarksIncomplete covers the root-exits-first
+// path. The install must return promptly without waiting for a long-lived
+// setsid child, mark tracking incomplete, record the child with a kernel
+// start time, and leave the detached process actually running (not in
+// job-control stop state from our cleanup SIGSTOP).
+func TestRunDaemonOutlivingRootMarksIncomplete(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no /bin/sh available")
 	}
@@ -161,35 +203,56 @@ func TestRunSetsidDetachesDaemon(t *testing.T) {
 	allowTempDir(t, work)
 
 	pidfile := filepath.Join(work, "daemon.pid")
-	script := "setsid /bin/sh -c 'echo $$ > " + pidfile + "; sleep 60' &\n" +
-		"sleep 0.3\n" +
+	late := filepath.Join(work, "late-file")
+	script := "setsid /bin/sh -c 'echo $$ > " + pidfile + "; sleep 0.4; echo done > " + late + "' >/dev/null 2>&1 &\n" +
 		"exit 0\n"
 
 	start := time.Now()
 	res, err := Run(Options{
 		Command: []string{"/bin/sh", "-c", script},
 		WorkDir: work,
-		// No timeout — the install must return on its own.
 	}, backup)
 	elapsed := time.Since(start)
-
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if elapsed > 10*time.Second {
-		t.Fatalf("Run hung — took %v; setsid detach didn't release the daemon", elapsed)
+	t.Cleanup(func() {
+		for _, d := range res.SpawnedDaemons {
+			_ = exec.Command("kill", "-9", strconv.Itoa(d.PID)).Run()
+		}
+		if b, _ := os.ReadFile(pidfile); len(b) > 0 {
+			_ = exec.Command("kill", "-9", strings.TrimSpace(string(b))).Run()
+		}
+	})
+
+	if elapsed > 5*time.Second {
+		t.Fatalf("Run hung for %v waiting on a daemon; root exit should return promptly", elapsed)
 	}
 	if res.ExitErr != nil {
-		t.Errorf("ExitErr = %v, want nil (install exited 0)", res.ExitErr)
+		t.Errorf("ExitErr = %v, want nil (root exited 0)", res.ExitErr)
+	}
+	if !res.TrackingIncomplete {
+		t.Error("TrackingIncomplete = false, want true when root exits with a live child")
 	}
 	if len(res.SpawnedDaemons) == 0 {
-		t.Errorf("SpawnedDaemons empty; setsid handler should have recorded the daemon")
+		t.Fatal("SpawnedDaemons empty; live child at root exit was not recorded")
+	}
+	for _, d := range res.SpawnedDaemons {
+		if d.StartTime == 0 {
+			t.Errorf("daemon pid=%d has no start time; liveness cannot be checked safely", d.PID)
+		}
 	}
 
-	// Clean up the still-running daemon.
-	if pid, _ := os.ReadFile(pidfile); len(pid) > 0 {
-		pidStr := strings.TrimSpace(string(pid))
-		_ = exec.Command("kill", "-9", pidStr).Run()
+	// If cleanup left the tracee in a group-stop, this file never appears.
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		if _, err := os.Stat(late); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("detached child did not continue running: %s was never created", late)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 

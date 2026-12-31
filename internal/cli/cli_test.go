@@ -1,8 +1,14 @@
 package cli
 
 import (
+	"io"
+	"os"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/l1c7/fure/internal/manifest"
+	"github.com/l1c7/fure/internal/util"
 )
 
 // TestRunUnknownCommand covers the default branch of the top-level
@@ -98,5 +104,105 @@ func TestRunSandboxRunRejectsBadName(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "invalid name") {
 		t.Errorf("err = %v, want invalid-name error", err)
+	}
+}
+
+// captureStdout runs fn with os.Stdout redirected to a pipe and returns
+// what was written. cmdShow/cmdList write straight to os.Stdout (show's
+// deferred sections use fmt.Printf), so this is how we assert on their
+// text output without spawning a subprocess.
+func captureStdout(t *testing.T, fn func() error) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stdout
+	os.Stdout = w
+	runErr := fn()
+	_ = w.Close()
+	os.Stdout = old
+	out, readErr := io.ReadAll(r)
+	_ = r.Close()
+	if runErr != nil {
+		t.Fatalf("command failed: %v", runErr)
+	}
+	if readErr != nil {
+		t.Fatalf("read captured stdout: %v", readErr)
+	}
+	return string(out)
+}
+
+// TestShowAndListSurfaceIncompleteTrackingAndLiveness guards the CLI
+// side of the daemon fix: `list` must mark incomplete manifests, `show`
+// must warn that the file list is a lower bound, and daemon liveness
+// must use the recorded start time (an exited process must not be
+// labelled "still running"; a legacy record with no start time must be
+// "unknown", not assumed alive).
+func TestShowAndListSurfaceIncompleteTrackingAndLiveness(t *testing.T) {
+	t.Setenv("FURE_HOME", t.TempDir())
+	self := os.Getpid()
+	start := util.ProcStartTime(self)
+	if start == 0 {
+		t.Fatal("ProcStartTime(self) = 0")
+	}
+	m := &manifest.Manifest{
+		Name:               "inc",
+		InstalledAt:        time.Now().UTC(),
+		TrackingIncomplete: true,
+		SpawnedDaemons: []manifest.Daemon{
+			{PID: self, StartTime: start, Cmdline: "alive-process"},
+			{PID: 99999999, StartTime: 1, Cmdline: "dead-process"},
+			{PID: 12345, Cmdline: "legacy-process"},
+		},
+	}
+	if err := m.Write(); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := manifest.LoadIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx.Upsert(m)
+	if err := idx.Save(); err != nil {
+		t.Fatal(err)
+	}
+
+	showOut := captureStdout(t, func() error { return cmdShow([]string{"inc"}) })
+	for _, want := range []string{
+		"tracking incomplete:",
+		"lower bound",
+		"alive-process",
+		"[still running]",
+		"dead-process",
+		"[exited]",
+		"legacy-process",
+		"[liveness unknown",
+	} {
+		if !strings.Contains(showOut, want) {
+			t.Errorf("show output missing %q:\n%s", want, showOut)
+		}
+	}
+	sawIncompleteStatus := false
+	for _, line := range strings.Split(showOut, "\n") {
+		f := strings.Fields(line)
+		if len(f) == 2 && f[0] == "status" && f[1] == "tracking_incomplete" {
+			sawIncompleteStatus = true
+		}
+		if strings.Contains(line, "dead-process") && strings.Contains(line, "[still running]") {
+			t.Errorf("dead daemon labelled still running: %q", line)
+		}
+		if strings.Contains(line, "legacy-process") && strings.Contains(line, "[still running]") {
+			t.Errorf("legacy daemon without start time labelled still running: %q", line)
+		}
+	}
+
+	if !sawIncompleteStatus {
+		t.Errorf("show status row missing tracking_incomplete:\n%s", showOut)
+	}
+
+	listOut := captureStdout(t, func() error { return cmdList(nil) })
+	if !strings.Contains(listOut, "inc") || !strings.Contains(listOut, "incomplete") {
+		t.Errorf("list output missing incomplete status for inc:\n%s", listOut)
 	}
 }

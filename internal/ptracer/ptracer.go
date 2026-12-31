@@ -76,10 +76,13 @@ type Result struct {
 	SideEffects      map[string]int
 	SideEffectCalls  []manifest.SideEffectCall
 	OutboundConnects []manifest.OutboundConnect
-	// SpawnedDaemons: tracees the install called setsid on. We
-	// PTRACE_DETACH at that point so the install can complete
-	// instead of waiting for the daemon; the pid lives on,
-	// orphaned to init.
+	// TrackingIncomplete is true when the install script exited while
+	// traced descendants were still alive. Run detaches them at that
+	// point (so the install returns promptly) and marks the file list as
+	// a lower bound: their syscalls after detach are not observed.
+	TrackingIncomplete bool
+	// SpawnedDaemons are the descendants still alive when the install
+	// script exited and that Run detached.
 	SpawnedDaemons []manifest.Daemon
 }
 
@@ -267,18 +270,30 @@ func Run(opts Options, backupDir string) (*Result, error) {
 	}
 
 	exitErr := traceLoop(st)
+	// If the root exited while descendants were still alive (a daemon or
+	// background service), traceLoop stops immediately instead of waiting
+	// for the daemon's lifetime. Detach those tracees cleanly and flag the
+	// manifest as a lower bound. A synchronous child (including setsid
+	// --wait) has already exited by the time the root does, so the normal
+	// path stays complete.
+	if errors.Is(exitErr, errRootLiveTracees) {
+		detachLiveTracees(st)
+	}
 
 	// Wait for the top-level exec.Cmd bookkeeping. The exit status we care
 	// about is the root's.
 	_ = cmd.Wait()
 
-	result := &Result{BackupDir: backupDir}
+	result := &Result{
+		BackupDir:          backupDir,
+		TrackingIncomplete: errors.Is(exitErr, errRootLiveTracees),
+	}
 	switch {
 	case timedOut:
 		result.ExitErr = fmt.Errorf("install timed out after %s", opts.Timeout)
 	case interrupted:
 		result.ExitErr = errors.New("install interrupted")
-	case exitErr != nil && !errors.Is(exitErr, errAllDone):
+	case exitErr != nil && !errors.Is(exitErr, errAllDone) && !errors.Is(exitErr, errRootLiveTracees):
 		result.ExitErr = exitErr
 	case st.rootExitStatus != 0:
 		result.ExitErr = fmt.Errorf("install exited with status %d", st.rootExitStatus)
@@ -407,12 +422,12 @@ type state struct {
 	// signals collected across the whole trace, surfaced in the manifest
 	// so uninstall can warn the user that what fure recorded is less than
 	// what actually happened.
-	ioUringSeen      bool                      // installer set up an io_uring; fs ops via the ring are invisible
-	evadedChecks     []string                  // paths like /proc/self/status the installer peeked at
-	sideEffects      map[string]int            // state-changing binaries invoked with call count
-	sideEffectCalls  []manifest.SideEffectCall // the same binaries, with argv recorded
+	ioUringSeen      bool                                // installer set up an io_uring; fs ops via the ring are invisible
+	evadedChecks     []string                            // paths like /proc/self/status the installer peeked at
+	sideEffects      map[string]int                      // state-changing binaries invoked with call count
+	sideEffectCalls  []manifest.SideEffectCall           // the same binaries, with argv recorded
 	outboundConnects map[string]manifest.OutboundConnect // dedupe: "family|addr|port"
-	daemons          []manifest.Daemon                   // tracees we PTRACE_DETACHed on setsid
+	daemons          []manifest.Daemon                   // tracees detached when the root exited
 }
 
 // maxBackupBytes mirrors tracker.maxBackupBytes; kept local to avoid a
@@ -429,6 +444,11 @@ func maxBackupBytes() int64 {
 }
 
 var errAllDone = errors.New("ptracer: tracee tree exited")
+
+// errRootLiveTracees means the root process exited while other tracees
+// were still alive. The caller must detach them and mark tracking
+// incomplete; waiting for them would hang installs that start daemons.
+var errRootLiveTracees = errors.New("ptracer: root exited with live tracees")
 
 // traceLoop runs the main ptrace wait loop. Returns errAllDone when all
 // tracees have exited normally, or a real error.
@@ -453,27 +473,41 @@ func traceLoop(st *state) error {
 		st.mu.Unlock()
 
 		if ws.Exited() {
-			if pid == st.rootPID {
+			isRoot := pid == st.rootPID
+			if isRoot {
 				st.rootExitStatus = ws.ExitStatus()
 			}
 			st.mu.Lock()
 			delete(st.tracees, pid)
-			empty := len(st.tracees) == 0
+			remaining := len(st.tracees)
 			st.mu.Unlock()
-			if empty {
+			if isRoot {
+				if remaining > 0 {
+					return errRootLiveTracees
+				}
+				return errAllDone
+			}
+			if remaining == 0 {
 				return errAllDone
 			}
 			continue
 		}
 		if ws.Signaled() {
-			if pid == st.rootPID {
+			isRoot := pid == st.rootPID
+			if isRoot {
 				st.rootExitStatus = 128 + int(ws.Signal())
 			}
 			st.mu.Lock()
 			delete(st.tracees, pid)
-			empty := len(st.tracees) == 0
+			remaining := len(st.tracees)
 			st.mu.Unlock()
-			if empty {
+			if isRoot {
+				if remaining > 0 {
+					return errRootLiveTracees
+				}
+				return errAllDone
+			}
+			if remaining == 0 {
 				return errAllDone
 			}
 			continue
@@ -614,33 +648,6 @@ func entrySyscall(st *state, t *tracee, r *regs) {
 		// can't see with ptrace. Record it; the install proceeds but the
 		// manifest will warn that what we tracked may be incomplete.
 		noteIoUring(st)
-	case sysSetsid:
-		// setsid is the "I am becoming a daemon" signal. Without
-		// this handler, the tracer waits for every tracee to exit
-		// before returning — a long-lived daemon (sleep 86400,
-		// systemd user units, etc.) blocks the install indefinitely
-		// even though its PID 1 has already finished. Fix:
-		// snapshot the tracee's identity now, PTRACE_DETACH, and
-		// drop it from st.tracees so the wait loop stops expecting
-		// its events. The daemon survives, orphaned to init, and
-		// shows up on the manifest's SpawnedDaemons list.
-		//
-		// We never detach the root tracee: it's running the install
-		// script itself and a shell's own session setup must not
-		// make us lose track of its children.
-		if t.pid != st.rootPID {
-			noteDaemonDetach(st, t.pid)
-			_ = syscall.PtraceDetach(t.pid)
-			st.mu.Lock()
-			delete(st.tracees, t.pid)
-			st.mu.Unlock()
-			// Clear pending syscall bookkeeping; exitSyscall
-			// won't run for this tracee anymore.
-			t.pendingOp = ""
-			t.pendingOp2 = ""
-			t.pendingSyscall = 0
-			return
-		}
 	case sysExecve, sysExecveat:
 		var argvPtr uint64
 		if num == sysExecveat {
@@ -1337,26 +1344,132 @@ func noteIoUring(st *state) {
 	st.mu.Unlock()
 }
 
-// noteDaemonDetach records a tracee we're about to PTRACE_DETACH on
-// setsid. Reads /proc/<pid>/{comm,cmdline} while the tracee is still
-// stopped — once it resumes, those files could change (exec, etc.).
-func noteDaemonDetach(st *state, pid int) {
-	comm := ""
-	if b, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid)); err == nil {
-		comm = strings.TrimSpace(string(b))
+// recordDaemon captures a tracee's identity (pid, comm, cmdline, kernel
+// start time) before it is detached. Deduped by pid+start time. Reading
+// /proc works while the tracee is stopped or running; StartTime is the
+// field that lets `fure show` distinguish it from a later PID reuse.
+func recordDaemon(st *state, pid int) {
+	start := util.ProcStartTime(pid)
+	if start == 0 {
+		return // already gone
 	}
-	cmdline := ""
-	if b, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid)); err == nil {
-		// cmdline is argv joined by NULs.
-		cmdline = strings.TrimRight(strings.ReplaceAll(string(b), "\x00", " "), " ")
+	d := manifest.Daemon{
+		PID:       pid,
+		StartTime: start,
+		Comm:      util.ProcComm(pid),
+		Cmdline:   util.ProcCmdline(pid),
 	}
 	st.mu.Lock()
-	st.daemons = append(st.daemons, manifest.Daemon{
-		PID:     pid,
-		Comm:    comm,
-		Cmdline: cmdline,
-	})
-	st.mu.Unlock()
+	defer st.mu.Unlock()
+	for _, existing := range st.daemons {
+		if existing.PID == d.PID && existing.StartTime == d.StartTime {
+			return
+		}
+	}
+	st.daemons = append(st.daemons, d)
+}
+
+// detachLiveTracees is called after the root exits while descendants are
+// still in st.tracees. It stops each remaining tracee, records it as a
+// spawned process, and PTRACE_DETACHes it so it keeps running normally.
+// The transport SIGSTOP is suppressed (never delivered), and a trailing
+// SIGCONT releases tracees that entered group-stop. Any new child
+// reported by a fork event is added to the set and handled on a later
+// pass.
+//
+// Errors are best-effort: if a tracee vanished (ESRCH), it is simply
+// removed. If detach fails for another reason, leaving the tracee
+// attached until fure exits is still safe: the kernel detaches tracees
+// when the tracer exits, and we do not set PTRACE_O_EXITKILL.
+func detachLiveTracees(st *state) {
+	const waitAll = 0x40000000 // __WALL
+	detached := map[int]bool{}
+	sentStop := map[int]bool{}
+
+	for {
+		st.mu.Lock()
+		pids := make([]int, 0, len(st.tracees))
+		for pid := range st.tracees {
+			pids = append(pids, pid)
+		}
+		st.mu.Unlock()
+		if len(pids) == 0 {
+			return
+		}
+		// Ask every still-attached tracee to stop. The SIGSTOP is only a
+		// transport: it must be suppressed before detaching, otherwise it
+		// stays pending and re-stops the process after PTRACE_DETACH (the
+		// "daemon left in T state" regression).
+		for _, pid := range pids {
+			_ = syscall.Kill(pid, syscall.SIGSTOP)
+			sentStop[pid] = true
+		}
+
+		for {
+			var ws syscall.WaitStatus
+			pid, err := syscall.Wait4(-1, &ws, waitAll, nil)
+			if err != nil {
+				if err == syscall.EINTR {
+					continue
+				}
+				if err == syscall.ECHILD {
+					return
+				}
+				return
+			}
+			if ws.Exited() || ws.Signaled() {
+				st.mu.Lock()
+				delete(st.tracees, pid)
+				st.mu.Unlock()
+				break
+			}
+			if !ws.Stopped() {
+				continue
+			}
+			// A fork/clone event may name a child not yet in our map.
+			if ws.StopSignal() == syscall.SIGTRAP {
+				switch ws.TrapCause() {
+				case syscall.PTRACE_EVENT_FORK, syscall.PTRACE_EVENT_VFORK, syscall.PTRACE_EVENT_CLONE:
+					if child, e := syscall.PtraceGetEventMsg(pid); e == nil {
+						cp := int(child)
+						if !detached[cp] {
+							st.mu.Lock()
+							if _, ok := st.tracees[cp]; !ok {
+								st.tracees[cp] = &tracee{pid: cp}
+							}
+							st.mu.Unlock()
+							_ = syscall.Kill(cp, syscall.SIGSTOP)
+							sentStop[cp] = true
+						}
+					}
+				}
+			}
+			// If we sent this tracee a SIGSTOP but the stop we caught is
+			// not that SIGSTOP (it was already sitting in a syscall or
+			// event stop), detaching now would leave the SIGSTOP pending.
+			// Resume it with SIGSTOP injected so the next stop is the
+			// signal-delivery/group stop; passing 0 to PTRACE_DETACH then
+			// consumes that signal. A SIGSTOP stop here can be detached
+			// directly.
+			if sentStop[pid] && ws.StopSignal() != syscall.SIGSTOP {
+				_ = syscall.PtraceSyscall(pid, int(syscall.SIGSTOP))
+				break
+			}
+			recordDaemon(st, pid)
+			_ = syscall.PtraceDetach(pid)
+			// PTRACE_DETACH restarts a tracee that was in a syscall or
+			// signal stop, but a tracee that entered a job-control
+			// group-stop because of the transport SIGSTOP can remain in
+			// state T after the tracer lets go. SIGCONT releases it.
+			_ = syscall.Kill(pid, syscall.SIGCONT)
+			detached[pid] = true
+			delete(sentStop, pid)
+			st.mu.Lock()
+			delete(st.tracees, pid)
+			st.mu.Unlock()
+			break
+		}
+	}
 }
 
 func noteEvasion(st *state, path string) {

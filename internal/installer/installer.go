@@ -51,9 +51,9 @@ type Options struct {
 	// SigURL / SigFile: a detached GPG signature over the install script.
 	// If either is set, fure verifies with `gpg --verify` before running
 	// anything. Keyring defaults to the user's default; override with Keyring.
-	SigURL   string
-	SigFile  string
-	Keyring  string
+	SigURL  string
+	SigFile string
+	Keyring string
 	// JSON emits a single structured record on stdout on success/failure
 	// in place of the usual chatty output. Human lines still go to stderr.
 	JSON bool
@@ -66,7 +66,7 @@ type Options struct {
 
 	Stdout io.Writer
 	Stderr io.Writer
-	Stdin    io.Reader
+	Stdin  io.Reader
 }
 
 func Install(opts Options) error {
@@ -396,14 +396,13 @@ func Install(opts Options) error {
 		}
 	}
 	// Daemons come from two sources:
-	//   (a) The tracer PTRACE_DETACHed the tracee when it called
-	//       setsid. That list is authoritative (we saw the actual
-	//       syscall) and arrives on res.SpawnedDaemons.
-	//   (b) sysobs post-snapshot spots any pid reparented to init
-	//       with a cmdline matching an owned path — catches
-	//       daemons that detached via a different idiom (double-
-	//       fork without setsid, systemd --user run) that the
-	//       tracer didn't recognize.
+	//   (a) Tracees still alive when the install script exited. The
+	//       tracer records and detaches them (res.SpawnedDaemons) and
+	//       sets res.TrackingIncomplete because their later syscalls are
+	//       no longer observed.
+	//   (b) The sysobs post-snapshot also spots a pid reparented to init
+	//       whose cmdline references an owned path — useful when a
+	//       service manager launched it outside our tracee tree.
 	// Merge; dedupe by pid.
 	daemons := sysobs.SpawnedDaemons(preSys, ownedPaths)
 	seenDaemons := map[int]bool{}
@@ -431,29 +430,33 @@ func Install(opts Options) error {
 	fileCaps := sysobs.FileCapabilities(capCandidates)
 
 	m := &manifest.Manifest{
-		Name:             opts.Name,
-		Source:           opts.URL,
-		InstalledAt:      time.Now().UTC(),
-		ScriptSHA256:     scriptHash,
-		InstallFailed:    res.ExitErr != nil,
-		IoUringSeen:      res.IoUringSeen,
-		EvadedChecks:     res.EvadedChecks,
-		SideEffects:      res.SideEffects,
-		SideEffectCalls:  res.SideEffectCalls,
-		NewListeners:     newListeners,
-		OutboundConnects: res.OutboundConnects,
-		NewModules:       newModules,
-		NewUsers:         newUsers,
-		NewGroups:        newGroups,
-		SpawnedDaemons:   daemons,
-		FileCapabilities: fileCaps,
-		Files:            res.Files,
+		Name:               opts.Name,
+		Source:             opts.URL,
+		InstalledAt:        time.Now().UTC(),
+		ScriptSHA256:       scriptHash,
+		InstallFailed:      res.ExitErr != nil,
+		TrackingIncomplete: res.TrackingIncomplete,
+		IoUringSeen:        res.IoUringSeen,
+		EvadedChecks:       res.EvadedChecks,
+		SideEffects:        res.SideEffects,
+		SideEffectCalls:    res.SideEffectCalls,
+		NewListeners:       newListeners,
+		OutboundConnects:   res.OutboundConnects,
+		NewModules:         newModules,
+		NewUsers:           newUsers,
+		NewGroups:          newGroups,
+		SpawnedDaemons:     daemons,
+		FileCapabilities:   fileCaps,
+		Files:              res.Files,
 	}
 
 	// Surface the signals immediately — the user should hear about io_uring
 	// or anti-debug probes before `fure list` ever runs.
 	if res.IoUringSeen {
 		fmt.Fprintln(opts.Stderr, "fure: WARNING — install opened an io_uring; file ops through the ring were invisible to the tracer. Manifest may be incomplete.")
+	}
+	if res.TrackingIncomplete {
+		fmt.Fprintln(opts.Stderr, "fure: WARNING — the install script exited while child processes were still running; fure stopped tracing them there. Files they change after that point are NOT in the manifest — treat the file list as a lower bound.")
 	}
 	if len(res.EvadedChecks) > 0 {
 		fmt.Fprintf(opts.Stderr, "fure: WARNING — install probed %d tracer-detection path(s): %s\n",
@@ -487,9 +490,17 @@ func Install(opts Options) error {
 		fmt.Fprintf(opts.Stdout, "fure: new group(s): %s\n", strings.Join(newGroups, ", "))
 	}
 	if len(daemons) > 0 {
-		fmt.Fprintf(opts.Stdout, "fure: %d daemon(s) spawned by the install are still running:\n", len(daemons))
+		fmt.Fprintf(opts.Stdout, "fure: %d spawned process(es) recorded (fure does not kill them):\n", len(daemons))
 		for _, d := range daemons {
-			fmt.Fprintf(opts.Stdout, "  pid=%d %s\n", d.PID, abbrevN(d.Cmdline, 120))
+			state := "liveness unknown"
+			if d.StartTime != 0 {
+				if d.Alive() {
+					state = "still running"
+				} else {
+					state = "exited"
+				}
+			}
+			fmt.Fprintf(opts.Stdout, "  pid=%d [%s] %s\n", d.PID, state, abbrevN(d.Cmdline, 120))
 		}
 	}
 	if len(fileCaps) > 0 {
@@ -553,6 +564,9 @@ func Install(opts Options) error {
 		writeInstallJSON(opts.Stdout, m, scriptHash)
 	} else {
 		fmt.Fprintf(opts.Stdout, "fure: %s %q — %d tracked files\n", status, opts.Name, len(m.Files))
+		if m.TrackingIncomplete {
+			fmt.Fprintln(opts.Stdout, "tracking was incomplete: the manifest is a lower bound because child processes were still running when the script exited")
+		}
 		if m.InstallFailed {
 			fmt.Fprintln(opts.Stdout, "the manifest records what was observed so you can still uninstall; re-run with --force after fixing the cause")
 		}
@@ -574,21 +588,23 @@ func Install(opts Options) error {
 // new fields may be added at the end.
 func writeInstallJSON(w io.Writer, m *manifest.Manifest, scriptHash string) {
 	record := struct {
-		Event         string    `json:"event"`
-		Name          string    `json:"name"`
-		Source        string    `json:"source,omitempty"`
-		InstalledAt   time.Time `json:"installed_at"`
-		ScriptSHA256  string    `json:"script_sha256,omitempty"`
-		Files         int       `json:"files"`
-		InstallFailed bool      `json:"install_failed"`
+		Event              string    `json:"event"`
+		Name               string    `json:"name"`
+		Source             string    `json:"source,omitempty"`
+		InstalledAt        time.Time `json:"installed_at"`
+		ScriptSHA256       string    `json:"script_sha256,omitempty"`
+		Files              int       `json:"files"`
+		InstallFailed      bool      `json:"install_failed"`
+		TrackingIncomplete bool      `json:"tracking_incomplete"`
 	}{
-		Event:         "install",
-		Name:          m.Name,
-		Source:        m.Source,
-		InstalledAt:   m.InstalledAt,
-		ScriptSHA256:  scriptHash,
-		Files:         len(m.Files),
-		InstallFailed: m.InstallFailed,
+		Event:              "install",
+		Name:               m.Name,
+		Source:             m.Source,
+		InstalledAt:        m.InstalledAt,
+		ScriptSHA256:       scriptHash,
+		Files:              len(m.Files),
+		InstallFailed:      m.InstallFailed,
+		TrackingIncomplete: m.TrackingIncomplete,
 	}
 	b, _ := json.Marshal(record)
 	fmt.Fprintln(w, string(b))

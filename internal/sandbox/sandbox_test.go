@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
@@ -121,5 +122,49 @@ func TestLoadMetadataRejectsInvalidName(t *testing.T) {
 	// bail BEFORE the file open.
 	if errors.Is(err, os.ErrNotExist) {
 		t.Errorf("loadMetadata reached disk before name validation; err = %v", err)
+	}
+}
+
+// TestInstallNonzeroScriptReturnsErrorPreservingSandbox is the regression
+// for `fure sandbox install` exiting 0 when the install script failed.
+// A fake bwrap lets us exercise the exit-code path without bubblewrap or
+// user namespaces: the metadata must still be written with the script's
+// exit code, and Install must return an error so the CLI exits nonzero.
+func TestInstallNonzeroScriptReturnsErrorPreservingSandbox(t *testing.T) {
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		t.Skip("/bin/sh not available")
+	}
+	withTempFureHome(t)
+	bin := t.TempDir()
+	bwrap := filepath.Join(bin, "bwrap")
+	if err := os.WriteFile(bwrap, []byte("#!/bin/sh\nexit 7\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	script := filepath.Join(t.TempDir(), "install.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 7\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	err := Install(InstallOpts{
+		Name: "sbx", File: script, Shell: "/bin/sh", Yes: true,
+		Stdout: &out, Stderr: &errBuf, Stdin: strings.NewReader(""),
+	})
+	if err == nil {
+		t.Fatalf("Install returned nil for a script that exited 7; stdout=%s stderr=%s", out.String(), errBuf.String())
+	}
+	if !strings.Contains(err.Error(), "exited with status 7") {
+		t.Errorf("error = %v, want mention of status 7", err)
+	}
+	if !strings.Contains(errBuf.String(), "install script exited 7") {
+		t.Errorf("stderr missing exit status warning:\n%s", errBuf.String())
+	}
+	md, loadErr := Load("sbx")
+	if loadErr != nil {
+		t.Fatalf("sandbox metadata not preserved after failed install: %v", loadErr)
+	}
+	if md.InstallRC != 7 {
+		t.Errorf("metadata InstallRC = %d, want 7", md.InstallRC)
 	}
 }

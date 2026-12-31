@@ -65,15 +65,16 @@ func runPtrace(opts Options, backupDir string) (*Result, error) {
 		return nil, err
 	}
 	return &Result{
-		Files:            res.Files,
-		BackupDir:        res.BackupDir,
-		ExitErr:          res.ExitErr,
-		IoUringSeen:      res.IoUringSeen,
-		EvadedChecks:     res.EvadedChecks,
-		SideEffects:      res.SideEffects,
-		SideEffectCalls:  res.SideEffectCalls,
-		OutboundConnects: res.OutboundConnects,
-		SpawnedDaemons:   res.SpawnedDaemons,
+		Files:              res.Files,
+		BackupDir:          res.BackupDir,
+		ExitErr:            res.ExitErr,
+		IoUringSeen:        res.IoUringSeen,
+		EvadedChecks:       res.EvadedChecks,
+		SideEffects:        res.SideEffects,
+		SideEffectCalls:    res.SideEffectCalls,
+		OutboundConnects:   res.OutboundConnects,
+		TrackingIncomplete: res.TrackingIncomplete,
+		SpawnedDaemons:     res.SpawnedDaemons,
 	}, nil
 }
 
@@ -150,12 +151,13 @@ type Result struct {
 	// Non-filesystem observations from ptracer. The strace path leaves
 	// them empty — strace sees these too but we don't currently parse
 	// them out of the log (left as a TODO for the strace fallback).
-	IoUringSeen      bool
-	EvadedChecks     []string
-	SideEffects      map[string]int
-	SideEffectCalls  []manifest.SideEffectCall
-	OutboundConnects []manifest.OutboundConnect
-	SpawnedDaemons   []manifest.Daemon
+	IoUringSeen        bool
+	EvadedChecks       []string
+	SideEffects        map[string]int
+	SideEffectCalls    []manifest.SideEffectCall
+	OutboundConnects   []manifest.OutboundConnect
+	TrackingIncomplete bool
+	SpawnedDaemons     []manifest.Daemon
 }
 
 func Run(opts Options, backupDir string) (*Result, error) {
@@ -412,20 +414,21 @@ func Run(opts Options, backupDir string) (*Result, error) {
 // (e.g. a pre-existing directory we merely wrote into).
 //
 // Rules:
-//   First op is a creation-like op (truncating open, mkdir, link/symlink,
-//   rename-dst, creat): the install owns this path. CREATED if it exists at
-//   the end, DELETED if the install later removed it.
 //
-//   First op is create-or-append (openat O_CREAT without O_TRUNC): depends
-//   on whether the file existed with content before — approximated by the
-//   pre-image hash being non-empty. If it looked empty at snapshot time we
-//   treat it as CREATED (safe: an empty file is cheap to recreate from a
-//   backup if wrong).
+//	First op is a creation-like op (truncating open, mkdir, link/symlink,
+//	rename-dst, creat): the install owns this path. CREATED if it exists at
+//	the end, DELETED if the install later removed it.
 //
-//   First op is a modify-only op (write, truncate, chmod): MODIFIED, so
-//   long as something actually changed.
+//	First op is create-or-append (openat O_CREAT without O_TRUNC): depends
+//	on whether the file existed with content before — approximated by the
+//	pre-image hash being non-empty. If it looked empty at snapshot time we
+//	treat it as CREATED (safe: an empty file is cheap to recreate from a
+//	backup if wrong).
 //
-//   First op is unlink / rename-src on a path we saw existing: DELETED.
+//	First op is a modify-only op (write, truncate, chmod): MODIFIED, so
+//	long as something actually changed.
+//
+//	First op is unlink / rename-src on a path we saw existing: DELETED.
 func classify(t *touched, postExists bool) (manifest.FileOp, bool) {
 	// Transient files (created and removed during install) -> skip.
 	switch t.firstOp {

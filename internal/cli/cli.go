@@ -474,12 +474,12 @@ func cmdSandboxList(args []string) error {
 		return err
 	}
 	type row struct {
-		Name       string    `json:"name"`
-		Source     string    `json:"source,omitempty"`
+		Name        string    `json:"name"`
+		Source      string    `json:"source,omitempty"`
 		InstalledAt time.Time `json:"installed_at"`
-		Entry      string    `json:"entry,omitempty"`
-		RC         int       `json:"install_rc"`
-		Net        string    `json:"net_default"`
+		Entry       string    `json:"entry,omitempty"`
+		RC          int       `json:"install_rc"`
+		Net         string    `json:"net_default"`
 	}
 	var rows []row
 	for _, n := range names {
@@ -629,6 +629,13 @@ func cmdList(args []string) error {
 		status := "ok"
 		if e.InstallFailed {
 			status = "failed"
+		}
+		if e.TrackingIncomplete {
+			if status == "ok" {
+				status = "incomplete"
+			} else {
+				status += "+incomplete"
+			}
 		}
 		fmt.Fprintf(w, "%s\t%s\t%d\t%s\t%s\n", e.Name, status, e.FileCount, e.InstalledAt.Local().Format(time.RFC3339), src)
 	}
@@ -879,10 +886,24 @@ func cmdShow(args []string) error {
 	}
 	if len(m.SpawnedDaemons) > 0 {
 		defer func() {
-			fmt.Printf("\nspawned daemons (still running):\n")
+			fmt.Printf("\nspawned processes recorded (fure does not kill them):\n")
 			for _, d := range m.SpawnedDaemons {
-				fmt.Printf("  pid=%d %s\n", d.PID, d.Cmdline)
+				state := "liveness unknown (recorded before start-time tracking)"
+				if d.StartTime != 0 {
+					if d.Alive() {
+						state = "still running"
+					} else {
+						state = "exited"
+					}
+				}
+				fmt.Printf("  pid=%d [%s] %s\n", d.PID, state, d.Cmdline)
 			}
+		}()
+	}
+	if m.TrackingIncomplete {
+		defer func() {
+			fmt.Printf("\ntracking incomplete: the install script exited while child processes were still running.\n")
+			fmt.Printf("Files they changed after that point are not in this manifest; treat the file list as a lower bound.\n")
 		}()
 	}
 	fmt.Fprintf(w, "name\t%s\n", m.Name)
@@ -898,6 +919,13 @@ func cmdShow(args []string) error {
 	status := "ok"
 	if m.InstallFailed {
 		status = "install_failed"
+	}
+	if m.TrackingIncomplete {
+		if status == "ok" {
+			status = "tracking_incomplete"
+		} else {
+			status += "+tracking_incomplete"
+		}
 	}
 	fmt.Fprintf(w, "status\t%s\n", status)
 	fmt.Fprintf(w, "files\t%d created / %d modified / %d deleted\n", created, modified, deleted)
@@ -1309,14 +1337,14 @@ func cmdDrift(args []string) error {
 	autoRoots := !*noAuto
 	if *emitJSON {
 		type report struct {
-			Name     string   `json:"name"`
-			Tracked  int      `json:"tracked"`
-			Dirs     int      `json:"dirs"`
-			Missing  []string `json:"missing"`
-			Changed  []string `json:"changed"`
-			UserMod  []string `json:"user_modified"`
-			New      []string `json:"new"`
-			Err      string   `json:"error,omitempty"`
+			Name    string   `json:"name"`
+			Tracked int      `json:"tracked"`
+			Dirs    int      `json:"dirs"`
+			Missing []string `json:"missing"`
+			Changed []string `json:"changed"`
+			UserMod []string `json:"user_modified"`
+			New     []string `json:"new"`
+			Err     string   `json:"error,omitempty"`
 		}
 		var out []report
 		for _, name := range names {
@@ -1383,9 +1411,9 @@ func nilSafe(s []string) []string {
 // driftResult holds the raw numbers from a single drift computation so
 // both the text and JSON renderers can share one pass.
 type driftResult struct {
-	tracked, dirs                     int
+	tracked, dirs                       int
 	missing, changed, userMod, newFiles []string
-	err                               error
+	err                                 error
 }
 
 func computeDrift(name, extraRoots string) driftResult {

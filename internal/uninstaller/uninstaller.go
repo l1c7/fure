@@ -371,17 +371,18 @@ func Uninstall(opts Options) (*Report, error) {
 	}
 	if opts.JSON {
 		b, _ := json.Marshal(map[string]any{
-			"event":            "uninstall",
-			"name":             opts.Name,
-			"dry_run":          opts.DryRun,
-			"deleted_files":    len(rep.DeletedFiles),
-			"pruned_dirs":      len(rep.PrunedDirs),
-			"dirs_kept":        len(rep.DirsKept),
-			"skipped_shared":   len(rep.SkippedShared),
-			"skipped_pm":       rep.SkippedPM,
-			"skipped_modified": len(rep.SkippedModified),
-			"restored":         len(rep.Restored),
-			"errors":           rep.Errors,
+			"event":               "uninstall",
+			"name":                opts.Name,
+			"dry_run":             opts.DryRun,
+			"deleted_files":       len(rep.DeletedFiles),
+			"pruned_dirs":         len(rep.PrunedDirs),
+			"dirs_kept":           len(rep.DirsKept),
+			"skipped_shared":      len(rep.SkippedShared),
+			"skipped_pm":          rep.SkippedPM,
+			"skipped_modified":    len(rep.SkippedModified),
+			"restored":            len(rep.Restored),
+			"errors":              rep.Errors,
+			"tracking_incomplete": m.TrackingIncomplete,
 		})
 		fmt.Fprintln(opts.Stdout, string(b))
 		return rep, nil
@@ -460,9 +461,17 @@ func Uninstall(opts Options) (*Report, error) {
 		}
 	}
 	if len(m.SpawnedDaemons) > 0 {
-		fmt.Fprintf(opts.Stdout, "daemons the install spawned (fure did NOT kill them):\n")
+		fmt.Fprintf(opts.Stdout, "spawned processes recorded (fure did NOT kill them):\n")
 		for _, d := range m.SpawnedDaemons {
-			fmt.Fprintf(opts.Stdout, "  pid=%d %s\n", d.PID, d.Cmdline)
+			state := "liveness unknown (recorded before start-time tracking)"
+			if d.StartTime != 0 {
+				if d.Alive() {
+					state = "still running"
+				} else {
+					state = "exited"
+				}
+			}
+			fmt.Fprintf(opts.Stdout, "  pid=%d [%s] %s\n", d.PID, state, d.Cmdline)
 		}
 	}
 	if len(m.FileCapabilities) > 0 {
@@ -473,6 +482,9 @@ func Uninstall(opts Options) (*Report, error) {
 	}
 	if m.IoUringSeen {
 		fmt.Fprintln(opts.Stdout, "note: this install used io_uring — file ops through the ring were never tracked and are NOT in the list above.")
+	}
+	if m.TrackingIncomplete {
+		fmt.Fprintln(opts.Stdout, "note: tracking was incomplete — the install script exited while child processes were still running. Files they changed after that point were never tracked and are NOT in the list above.")
 	}
 	if len(rep.SkippedModified) > 0 && !opts.RestoreModified {
 		fmt.Fprintln(opts.Stdout, "modified files left in place (re-run with --restore-modified to revert):")

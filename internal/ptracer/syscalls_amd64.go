@@ -44,12 +44,6 @@ const (
 	sysExit      = 60
 	sysExitGroup = 231
 
-	// setsid is the signal that a tracee is detaching into a new
-	// session — the install just spawned a daemon. We PTRACE_DETACH
-	// at setsid entry so the daemon's lifetime no longer blocks the
-	// install, and record it in Result.SpawnedDaemons.
-	sysSetsid = 112
-
 	// Detection-only. We can't intercept io_uring writes (the ring buffer
 	// bypasses per-op syscalls), but we can notice when a tracee opens one
 	// and warn the manifest is incomplete for that process.
@@ -66,7 +60,8 @@ const (
 
 // argAt returns the n-th syscall arg from a PtraceRegs snapshot captured at
 // syscall-entry. x86_64 System V ABI (syscall version):
-//   rdi, rsi, rdx, r10, r8, r9
+//
+//	rdi, rsi, rdx, r10, r8, r9
 func argAt(r *regs, n int) uint64 {
 	switch n {
 	case 0:

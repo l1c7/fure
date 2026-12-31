@@ -58,24 +58,24 @@ type Metadata struct {
 }
 
 type InstallOpts struct {
-	Name     string
-	URL      string
-	File     string
-	Entry    string // path to the binary that `fure run` should exec
-	Shell    string
-	Net      string // "none" (default) or "share"
-	Timeout  time.Duration
-	Yes      bool
-	Stdout   io.Writer
-	Stderr   io.Writer
-	Stdin    io.Reader
+	Name    string
+	URL     string
+	File    string
+	Entry   string // path to the binary that `fure run` should exec
+	Shell   string
+	Net     string // "none" (default) or "share"
+	Timeout time.Duration
+	Yes     bool
+	Stdout  io.Writer
+	Stderr  io.Writer
+	Stdin   io.Reader
 }
 
 type RunOpts struct {
-	Name  string
-	Args  []string
-	Entry string // overrides metadata if set
-	Net   string // "none" | "share"; overrides metadata if set
+	Name   string
+	Args   []string
+	Entry  string // overrides metadata if set
+	Net    string // "none" | "share"; overrides metadata if set
 	Stdin  io.Reader
 	Stdout io.Writer
 	Stderr io.Writer
@@ -174,9 +174,9 @@ func Install(opts InstallOpts) error {
 	}
 	if rc != 0 {
 		fmt.Fprintf(opts.Stderr, "fure sandbox: install script exited %d — sandbox state preserved; run `fure run %s` to try it anyway\n", rc, opts.Name)
-	} else {
-		fmt.Fprintf(opts.Stdout, "fure sandbox: installed %q (entry=%s)\n", opts.Name, firstNonEmpty(opts.Entry, "<unset — pass --entry on run>"))
+		return fmt.Errorf("sandbox install %q: install script exited with status %d (sandbox state preserved)", opts.Name, rc)
 	}
+	fmt.Fprintf(opts.Stdout, "fure sandbox: installed %q (entry=%s)\n", opts.Name, firstNonEmpty(opts.Entry, "<unset — pass --entry on run>"))
 	return nil
 }
 
@@ -264,12 +264,12 @@ func Load(name string) (*Metadata, error) { return loadMetadata(name) }
 // writable locations fully owned by us:
 //
 //   - /root (HOME)         — standard user-prefix target; most modern
-//                            curl|bash tools (bun, rustup, uv, deno,
-//                            nvm, mise, pipx, pnpm) write here.
+//     curl|bash tools (bun, rustup, uv, deno,
+//     nvm, mise, pipx, pnpm) write here.
 //   - /opt/<name>          — for installers that want a fixed prefix;
-//                            we create it writable and expose it via
-//                            FURE_PREFIX so install scripts that read
-//                            that env var honor it.
+//     we create it writable and expose it via
+//     FURE_PREFIX so install scripts that read
+//     that env var honor it.
 //
 // Installers that insist on writing to /usr/local without an env-var
 // opt-out don't work in the sandbox — the EPERM will surface clearly.
@@ -406,5 +406,3 @@ func firstNonEmpty(a, b string) string {
 	}
 	return b
 }
-
-

@@ -7,8 +7,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/l1c7/fure/internal/manifest"
 	"github.com/l1c7/fure/internal/uninstaller"
@@ -162,14 +165,14 @@ exit 1
 
 func TestScriptUsesSudo(t *testing.T) {
 	cases := map[string]bool{
-		"echo hi\nsudo apt install foo\n":             true,
-		"#!/bin/bash\nsudo -u user cmd\n":             true,
-		"# sudo is needed but we don't use it here":   false,
-		`echo "please use sudo on install"` + "\n":    true, // false positive: acceptable
-		"doas pkg_add bar\n":                          true,
-		"pkexec rm /etc/foo\n":                        true,
-		"echo sudoers\n":                              false, // word boundary
-		"":                                            false,
+		"echo hi\nsudo apt install foo\n":           true,
+		"#!/bin/bash\nsudo -u user cmd\n":           true,
+		"# sudo is needed but we don't use it here": false,
+		`echo "please use sudo on install"` + "\n":  true, // false positive: acceptable
+		"doas pkg_add bar\n":                        true,
+		"pkexec rm /etc/foo\n":                      true,
+		"echo sudoers\n":                            false, // word boundary
+		"":                                          false,
 	}
 	for body, want := range cases {
 		dir := t.TempDir()
@@ -231,5 +234,259 @@ func TestReinstallRequiresForce(t *testing.T) {
 	// And uninstall works at the end.
 	if _, err := uninstaller.Uninstall(uninstaller.Options{Name: "demo", Stdout: &out, Stderr: &errBuf}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestInstallDaemonOutlivingRootMarksIncomplete is the end-to-end
+// regression for daemon handling: the install script spawns a long-lived
+// setsid child and exits. Install must return promptly, persist the
+// observable files, mark the manifest tracking_incomplete, record the
+// daemon with a kernel start time, and warn in both stderr and stdout.
+func TestInstallDaemonOutlivingRootMarksIncomplete(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid not available")
+	}
+	t.Setenv("FURE_USE_STRACE", "") // exercise the default ptrace tracer
+	root := setupSandbox(t)
+	prefix := filepath.Join(root, "prefix")
+	if err := os.MkdirAll(prefix, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FR_PREFIX", prefix)
+
+	script := filepath.Join(root, "install.sh")
+	body := `#!/bin/bash
+set -e
+setsid /bin/sh -c 'echo $$ > "$FR_PREFIX/daemon.pid"; sleep 0.4; echo late > "$FR_PREFIX/late"; sleep 30' >/dev/null 2>&1 &
+echo root > "$FR_PREFIX/root-file"
+exit 0
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	start := time.Now()
+	err := Install(Options{
+		Name: "daemon", File: script, Yes: true, Shell: "bash",
+		Stdout: &out, Stderr: &errBuf, Stdin: strings.NewReader(""),
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("install: %v\nstdout: %s\nstderr: %s", err, out.String(), errBuf.String())
+	}
+	if elapsed > 10*time.Second {
+		t.Fatalf("install took %v; it waited on the daemon instead of marking tracking incomplete", elapsed)
+	}
+
+	m, err := manifest.Load("daemon")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for _, d := range m.SpawnedDaemons {
+			_ = exec.Command("kill", "-9", strconv.Itoa(d.PID)).Run()
+		}
+		if b, _ := os.ReadFile(filepath.Join(prefix, "daemon.pid")); len(b) > 0 {
+			_ = exec.Command("kill", "-9", strings.TrimSpace(string(b))).Run()
+		}
+	})
+
+	if !m.TrackingIncomplete {
+		t.Error("manifest.TrackingIncomplete = false, want true for a daemon outliving the script")
+	}
+	if len(m.SpawnedDaemons) == 0 {
+		t.Fatal("manifest.SpawnedDaemons is empty; daemon was not recorded")
+	}
+	for _, d := range m.SpawnedDaemons {
+		if d.StartTime == 0 {
+			t.Errorf("daemon pid=%d missing StartTime; cannot distinguish PID reuse", d.PID)
+		}
+	}
+	if len(m.Files) == 0 {
+		t.Error("manifest has no tracked files; expected at least the prefix/root file")
+	}
+	if !strings.Contains(errBuf.String(), "WARNING") || !strings.Contains(errBuf.String(), "lower bound") {
+		t.Errorf("stderr missing incomplete-tracking warning:\n%s", errBuf.String())
+	}
+	if !strings.Contains(out.String(), "tracking was incomplete") {
+		t.Errorf("stdout missing incomplete-tracking notice:\n%s", out.String())
+	}
+	idx, err := manifest.LoadIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := idx.Packages["daemon"]; !e.TrackingIncomplete {
+		t.Errorf("index entry TrackingIncomplete = false, want true: %+v", e)
+	}
+}
+
+// TestInstallSynchronousSetsidChildStaysComplete guards the other side
+// of the daemon fix: a child that calls setsid but is waited for before
+// the script exits must remain fully tracked and must NOT be labelled a
+// daemon or make the manifest incomplete.
+func TestInstallSynchronousSetsidChildStaysComplete(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid not available")
+	}
+	t.Setenv("FURE_USE_STRACE", "")
+	root := setupSandbox(t)
+	prefix := filepath.Join(root, "prefix")
+	if err := os.MkdirAll(prefix, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FR_PREFIX", prefix)
+
+	script := filepath.Join(root, "install.sh")
+	body := `#!/bin/bash
+set -e
+setsid --wait /bin/sh -c 'mkdir -p "$FR_PREFIX/.sync"; echo child > "$FR_PREFIX/.sync/child-file"'
+echo root > "$FR_PREFIX/root-file"
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	if err := Install(Options{
+		Name: "sync", File: script, Yes: true, Shell: "bash",
+		Stdout: &out, Stderr: &errBuf, Stdin: strings.NewReader(""),
+	}); err != nil {
+		t.Fatalf("install: %v\nstdout: %s\nstderr: %s", err, out.String(), errBuf.String())
+	}
+	m, err := manifest.Load("sync")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.TrackingIncomplete {
+		t.Error("TrackingIncomplete = true, want false for a synchronous setsid --wait child")
+	}
+	if len(m.SpawnedDaemons) != 0 {
+		t.Errorf("SpawnedDaemons = %+v, want none", m.SpawnedDaemons)
+	}
+	want := filepath.Join(prefix, ".sync", "child-file")
+	found := false
+	for _, f := range m.Files {
+		if f.Path == want {
+			found = true
+			if f.Op != manifest.Created {
+				t.Errorf("%s Op = %q, want CREATED", want, f.Op)
+			}
+		}
+	}
+	if !found {
+		t.Errorf("child file %s missing from manifest; files=%+v", want, m.Files)
+	}
+}
+
+// TestRestoreDotfilePreservesMode is the end-to-end regression cited by
+// installer.go's prescan conversion comment (it did not exist before).
+// A prescanned ~/.bashrc with mode 0640 and a user xattr is appended to
+// by the install, then uninstall --restore-modified must restore its
+// bytes, its mode, and its pre-existing xattr, and remove an xattr added
+// during install (when setfattr is available to add one).
+func TestRestoreDotfilePreservesMode(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+	t.Setenv("FURE_USE_STRACE", "")
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FURE_HOME", filepath.Join(root, "fure"))
+	t.Setenv("HOME", home)
+	t.Setenv("FURE_ALLOW_PREFIXES", home)
+
+	rc := filepath.Join(home, ".bashrc")
+	if err := os.WriteFile(rc, []byte("# base\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(rc, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	xattrOK := syscall.Setxattr(rc, "user.fure_test", []byte("before"), 0) == nil
+	t.Cleanup(func() { _ = syscall.Removexattr(rc, "user.fure_test") })
+
+	script := filepath.Join(root, "install.sh")
+	body := `#!/bin/bash
+set -e
+printf 'export FURE_TEST=1\n' >> "$HOME/.bashrc"
+if command -v setfattr >/dev/null 2>&1; then
+  setfattr -n user.fure_added -v bad "$HOME/.bashrc" 2>/dev/null || true
+fi
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := Install(Options{
+		Name: "dot", File: script, Yes: true, Shell: "bash",
+		Stdout: &out, Stderr: &errBuf, Stdin: strings.NewReader(""),
+	}); err != nil {
+		t.Fatalf("install: %v\nstdout: %s\nstderr: %s", err, out.String(), errBuf.String())
+	}
+	m, err := manifest.Load("dot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entry *manifest.File
+	for i := range m.Files {
+		if m.Files[i].Path == rc {
+			entry = &m.Files[i]
+			break
+		}
+	}
+	if entry == nil {
+		t.Fatalf(".bashrc missing from manifest; files=%+v", m.Files)
+	}
+	if entry.Op != manifest.Modified {
+		t.Errorf(".bashrc Op = %q, want MODIFIED", entry.Op)
+	}
+	mode, err := strconv.ParseUint(entry.PreMode, 8, 32)
+	if err != nil || mode&0o777 != 0o640 {
+		t.Errorf("PreMode = %q (parsed %o, err %v), want mode 0640", entry.PreMode, mode&0o777, err)
+	}
+	if xattrOK {
+		if got := entry.PreXattrs["user.fure_test"]; got != "6265666f7265" { // hex("before")
+			t.Errorf("PreXattrs[user.fure_test] = %q, want hex(before)", got)
+		}
+	}
+
+	if _, err := uninstaller.Uninstall(uninstaller.Options{
+		Name: "dot", RestoreModified: true, Stdout: &out, Stderr: &errBuf,
+	}); err != nil {
+		t.Fatalf("uninstall --restore-modified: %v\nstderr: %s", err, errBuf.String())
+	}
+	st, err := os.Stat(rc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := st.Mode().Perm(); got != 0o640 {
+		t.Errorf(".bashrc mode after restore = %o, want 0640 (chmod-to-000 regression)", got)
+	}
+	b, err := os.ReadFile(rc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b) != "# base\n" {
+		t.Errorf(".bashrc content after restore = %q, want %q", string(b), "# base\n")
+	}
+	if xattrOK {
+		buf := make([]byte, 64)
+		n, err := syscall.Getxattr(rc, "user.fure_test", buf)
+		if err != nil || string(buf[:n]) != "before" {
+			t.Errorf("pre-existing xattr after restore = %q, err=%v; want before", string(buf[:n]), err)
+		}
+		if _, err := syscall.Getxattr(rc, "user.fure_added", buf); err == nil {
+			t.Error("installer-added xattr user.fure_added survived --restore-modified")
+		}
 	}
 }
