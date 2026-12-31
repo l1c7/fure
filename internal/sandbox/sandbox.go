@@ -94,6 +94,9 @@ func Install(opts InstallOpts) error {
 	if _, err := exec.LookPath("bwrap"); err != nil {
 		return fmt.Errorf("bwrap not found — install bubblewrap (apt install bubblewrap)")
 	}
+	if err := paths.ValidName(opts.Name); err != nil {
+		return fmt.Errorf("sandbox install: %w", err)
+	}
 	shell := opts.Shell
 	if shell == "" {
 		shell = "bash"
@@ -180,8 +183,8 @@ func Install(opts InstallOpts) error {
 // Run execs the entry point of a sandboxed install. Writes land in the
 // same upper/work overlay — persistent across runs.
 func Run(opts RunOpts) error {
-	if opts.Name == "" {
-		return errors.New("sandbox run: name required")
+	if err := paths.ValidName(opts.Name); err != nil {
+		return fmt.Errorf("sandbox run: %w", err)
 	}
 	if _, err := exec.LookPath("bwrap"); err != nil {
 		return fmt.Errorf("bwrap not found — install bubblewrap")
@@ -220,8 +223,8 @@ func Run(opts RunOpts) error {
 // Uninstall deletes the sandbox dir for the given name. No undo — the
 // overlay is gone. Returns nil if the sandbox doesn't exist.
 func Uninstall(name string) error {
-	if name == "" {
-		return errors.New("sandbox uninstall: name required")
+	if err := paths.ValidName(name); err != nil {
+		return fmt.Errorf("sandbox uninstall: %w", err)
 	}
 	dir := paths.SandboxDir(name)
 	if _, err := os.Stat(dir); os.IsNotExist(err) {
@@ -383,6 +386,9 @@ func saveMetadata(name string, md Metadata) error {
 }
 
 func loadMetadata(name string) (*Metadata, error) {
+	if err := paths.ValidName(name); err != nil {
+		return nil, err
+	}
 	b, err := os.ReadFile(filepath.Join(paths.SandboxDir(name), "fure.json"))
 	if err != nil {
 		return nil, fmt.Errorf("load sandbox %q: %w", name, err)

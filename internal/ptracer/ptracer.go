@@ -51,12 +51,16 @@ type Options struct {
 }
 
 type PrescanEntry struct {
-	Exists bool
-	SHA256 string
-	Mode   string
-	IsDir  bool
-	IsLink bool
-	Backup string
+	Exists   bool
+	SHA256   string
+	Mode     string
+	ModeBits os.FileMode
+	IsDir    bool
+	IsLink   bool
+	UID      int
+	GID      int
+	Xattrs   map[string]string
+	Backup   string
 }
 
 type Result struct {
@@ -107,6 +111,13 @@ type touched struct {
 
 type tracee struct {
 	pid int
+	// attached is false until this tracee has consumed its initial
+	// attach-stop (SIGSTOP delivered by the kernel when TRACEFORK /
+	// TRACECLONE adopts it). The first signal we see on a new tracee
+	// MUST be swallowed with signal 0 — forwarding it as SIGSTOP would
+	// leave the tracee permanently stopped, which is the exact symptom
+	// the "detached-daemon hang + stopped orphans" report described.
+	attached bool
 	// pendingPath carries the resolved absolute path from syscall-entry to
 	// syscall-exit, so we only act on successful syscalls. pendingSyscall
 	// is the syscall number we expect to see at the exit stop; a mismatch
@@ -160,20 +171,33 @@ func Run(opts Options, backupDir string) (*Result, error) {
 
 	st := &state{
 		rootPID:     rootPID,
-		tracees:     map[int]*tracee{rootPID: {pid: rootPID}},
+		tracees:     map[int]*tracee{rootPID: {pid: rootPID, attached: true}},
 		byPath:      map[string]*touched{},
 		usedBackups: map[string]int{},
 		backupDir:   backupDir,
 		maxBackup:   maxBackupBytes(),
 		log:         logW,
 	}
-	// Seed prescan.
+	// Seed prescan. Also synthesize a util.StatInfo from the prescan
+	// data so the downstream "capture Pre* metadata on Modified"
+	// branch — which gates on t.preStat != nil — stamps the manifest
+	// correctly for prescanned dotfiles. Previously PreMode/PreUID/
+	// PreGID/PreXattrs were missing for every prescanned entry
+	// because we left preStat nil.
 	for p, pe := range opts.Prescan {
 		t := &touched{prescanned: true}
 		if pe.Exists {
 			t.preExists = true
 			t.preSHA = pe.SHA256
 			t.backup = pe.Backup
+			t.preStat = &util.StatInfo{
+				Mode:   pe.ModeBits,
+				IsDir:  pe.IsDir,
+				IsLink: pe.IsLink,
+				UID:    pe.UID,
+				GID:    pe.GID,
+				Xattrs: pe.Xattrs,
+			}
 		}
 		st.byPath[p] = t
 	}
@@ -196,15 +220,31 @@ func Run(opts Options, backupDir string) (*Result, error) {
 		return nil, fmt.Errorf("resume: %w", err)
 	}
 
-	// Install timeout AND outer-process SIGINT both land as a SIGKILL to
-	// the install's process group. The tracer loop sees ECHILD and
-	// returns normally, so our defers still run.
+	// Install timeout AND outer-process SIGINT both tear the whole
+	// tracee tree down. The naive "kill the install's process group"
+	// doesn't reach a tracee that called setsid / daemon() / setpgid,
+	// which is exactly how malware (and legitimate installers like
+	// systemd units and nohup) detach — the pgid kill would miss them
+	// and the trace loop would sit in Wait4 forever. So we SIGKILL
+	// the pgid AND every individual tracee we know about.
 	var timedOut, interrupted bool
 	pgid := rootPID
+	killAll := func() {
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		st.mu.Lock()
+		pids := make([]int, 0, len(st.tracees))
+		for pid := range st.tracees {
+			pids = append(pids, pid)
+		}
+		st.mu.Unlock()
+		for _, pid := range pids {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	}
 	if opts.Timeout > 0 {
 		timer := time.AfterFunc(opts.Timeout, func() {
 			timedOut = true
-			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			killAll()
 		})
 		defer timer.Stop()
 	}
@@ -215,7 +255,7 @@ func Run(opts Options, backupDir string) (*Result, error) {
 			select {
 			case <-opts.Ctx.Done():
 				interrupted = true
-				_ = syscall.Kill(-pgid, syscall.SIGKILL)
+				killAll()
 			case <-done:
 			}
 		}()
@@ -393,6 +433,7 @@ func traceLoop(st *state) error {
 			}
 			return err
 		}
+		st.mu.Lock()
 		t, ok := st.tracees[pid]
 		if !ok {
 			// A new child we haven't seen yet — gets attached via TRACEFORK.
@@ -400,23 +441,30 @@ func traceLoop(st *state) error {
 			t = &tracee{pid: pid}
 			st.tracees[pid] = t
 		}
+		st.mu.Unlock()
 
 		if ws.Exited() {
 			if pid == st.rootPID {
 				st.rootExitStatus = ws.ExitStatus()
 			}
+			st.mu.Lock()
 			delete(st.tracees, pid)
-			if len(st.tracees) == 0 {
+			empty := len(st.tracees) == 0
+			st.mu.Unlock()
+			if empty {
 				return errAllDone
 			}
 			continue
 		}
 		if ws.Signaled() {
-			delete(st.tracees, pid)
 			if pid == st.rootPID {
 				st.rootExitStatus = 128 + int(ws.Signal())
 			}
-			if len(st.tracees) == 0 {
+			st.mu.Lock()
+			delete(st.tracees, pid)
+			empty := len(st.tracees) == 0
+			st.mu.Unlock()
+			if empty {
 				return errAllDone
 			}
 			continue
@@ -430,21 +478,25 @@ func traceLoop(st *state) error {
 		sig := ws.StopSignal()
 		// Syscall-stop uses (SIGTRAP | 0x80) because of TRACESYSGOOD.
 		if sig == syscall.SIGTRAP|0x80 {
+			t.attached = true
 			handleSyscallStop(st, t)
 			_ = syscall.PtraceSyscall(pid, 0)
 			continue
 		}
 		// Event stops: TRAP with event code in upper bits.
 		if sig == syscall.SIGTRAP {
+			t.attached = true
 			event := ws.TrapCause()
 			if event == syscall.PTRACE_EVENT_FORK ||
 				event == syscall.PTRACE_EVENT_VFORK ||
 				event == syscall.PTRACE_EVENT_CLONE {
 				childPID, err := syscall.PtraceGetEventMsg(pid)
 				if err == nil {
+					st.mu.Lock()
 					if _, ok := st.tracees[int(childPID)]; !ok {
 						st.tracees[int(childPID)] = &tracee{pid: int(childPID)}
 					}
+					st.mu.Unlock()
 				}
 				_ = syscall.PtraceSyscall(pid, 0)
 				continue
@@ -455,6 +507,25 @@ func traceLoop(st *state) error {
 				continue
 			}
 			// Plain SIGTRAP with no event: resume without forwarding sig.
+			_ = syscall.PtraceSyscall(pid, 0)
+			continue
+		}
+		// First stop of a freshly-attached tracee: the kernel delivers
+		// a SIGSTOP (or sometimes a different signal) as the attach
+		// handshake. Forwarding it would stop the tracee indefinitely
+		// — swallow it with signal 0. The group-stop machinery still
+		// works for later legitimate stops because `attached` is now
+		// true.
+		if !t.attached {
+			t.attached = true
+			_ = syscall.PtraceSyscall(pid, 0)
+			continue
+		}
+		// A SIGSTOP on an already-attached tracee is usually a
+		// group-stop initiated by the tracee itself (e.g. shell job
+		// control). Forwarding it with 0 avoids re-stopping. Real
+		// signals from outside still go through unchanged.
+		if sig == syscall.SIGSTOP {
 			_ = syscall.PtraceSyscall(pid, 0)
 			continue
 		}
@@ -489,18 +560,27 @@ func handleSyscallStop(st *state, t *tracee) {
 func entrySyscall(st *state, t *tracee, r *regs) {
 	num := syscallNum(r)
 	switch num {
-	case sysOpenat, sysOpen:
+	case sysOpenat, sysOpen, sysOpenat2:
 		var flags uint64
 		var dirfd int64
 		var pathArg int
-		if num == sysOpenat {
+		switch num {
+		case sysOpenat:
 			dirfd = int64(argAt(r, 0))
 			pathArg = 1
 			flags = argAt(r, 2)
-		} else {
+		case sysOpen:
 			dirfd = atFDCWD
 			pathArg = 0
 			flags = argAt(r, 1)
+		case sysOpenat2:
+			// int openat2(int dirfd, const char *path,
+			//             struct open_how *how, size_t size);
+			// open_how's first field is __u64 flags, so the first 8
+			// bytes at how* are the flags we care about.
+			dirfd = int64(argAt(r, 0))
+			pathArg = 1
+			flags = peekU64(t.pid, uintptr(argAt(r, 2)))
 		}
 		// Peek the path regardless of flags, so we can notice tracer-
 		// evasion probes (/proc/self/status, /proc/<pid>/status). Those
@@ -658,8 +738,19 @@ func entrySyscall(st *state, t *tracee, r *regs) {
 		t.pendingPath = path
 		t.pendingOp = opChmod
 		snapshotIfNew(st, path)
-	case sysFchmodat:
+	case sysFchmodat, sysFchmodat2:
+		// fchmodat(dfd, path, mode) and fchmodat2(dfd, path, mode, flags).
+		// Treat identically — we only care about "which path got chmodded".
 		path := resolveAt(t, int64(argAt(r, 0)), peekString(t.pid, uintptr(argAt(r, 1))))
+		if path == "" {
+			return
+		}
+		t.pendingPath = path
+		t.pendingOp = opChmod
+		snapshotIfNew(st, path)
+	case sysFchmod:
+		// int fchmod(int fd, mode_t mode) — resolve fd via /proc.
+		path := readFdPath(t.pid, int(argAt(r, 0)))
 		if path == "" {
 			return
 		}
@@ -673,6 +764,55 @@ func entrySyscall(st *state, t *tracee, r *regs) {
 		}
 		t.pendingPath = path
 		t.pendingOp = opTrunc
+		snapshotIfNew(st, path)
+	case sysFtruncate:
+		// int ftruncate(int fd, off_t length) — fd → path via /proc.
+		path := readFdPath(t.pid, int(argAt(r, 0)))
+		if path == "" {
+			return
+		}
+		t.pendingPath = path
+		t.pendingOp = opTrunc
+		snapshotIfNew(st, path)
+	case sysMknod:
+		// int mknod(const char *path, mode_t mode, dev_t dev).
+		// Creates a regular file, pipe, or device node.
+		path := resolveAbs(t, peekString(t.pid, uintptr(argAt(r, 0))))
+		if path == "" {
+			return
+		}
+		t.pendingPath = path
+		t.pendingOp = opCreate
+		snapshotIfNew(st, path)
+	case sysMknodat:
+		path := resolveAt(t, int64(argAt(r, 0)), peekString(t.pid, uintptr(argAt(r, 1))))
+		if path == "" {
+			return
+		}
+		t.pendingPath = path
+		t.pendingOp = opCreate
+		snapshotIfNew(st, path)
+	case sysUtimensat:
+		// int utimensat(int dirfd, const char *path, const struct
+		//               timespec times[2], int flags).
+		// With path == NULL this operates on dirfd — then it's a
+		// pure fd-based op; resolve via /proc.
+		rawPath := peekString(t.pid, uintptr(argAt(r, 1)))
+		var path string
+		if rawPath == "" {
+			path = readFdPath(t.pid, int(argAt(r, 0)))
+		} else {
+			path = resolveAt(t, int64(argAt(r, 0)), rawPath)
+		}
+		if path == "" {
+			return
+		}
+		t.pendingPath = path
+		// Treat as a chmod-ish metadata-only change. It's not a
+		// content modification, but it IS a change installers
+		// legitimately perform (touch, cp -p) that should be
+		// reflected in the manifest.
+		t.pendingOp = opChmod
 		snapshotIfNew(st, path)
 	default:
 		return // unhandled; not a file-affecting syscall we care about
@@ -749,6 +889,58 @@ func snapshotIfNew(st *state, path string) {
 	if err := copyFile(path, dst); err == nil {
 		t.backup = name
 	}
+}
+
+// peekU64 reads an 8-byte little-endian value from the tracee at addr.
+// Used for openat2's open_how.flags (first field of the struct).
+func peekU64(pid int, addr uintptr) uint64 {
+	if addr == 0 {
+		return 0
+	}
+	word := make([]byte, 8)
+	if n, err := syscall.PtracePeekData(pid, addr, word); err != nil || n < 8 {
+		return 0
+	}
+	// amd64 is little-endian.
+	return uint64(word[0]) |
+		uint64(word[1])<<8 |
+		uint64(word[2])<<16 |
+		uint64(word[3])<<24 |
+		uint64(word[4])<<32 |
+		uint64(word[5])<<40 |
+		uint64(word[6])<<48 |
+		uint64(word[7])<<56
+}
+
+// readFdPath resolves a tracee's fd to its backing path via
+// /proc/<pid>/fd/<fd>. Used for fd-based syscalls (fchmod, ftruncate)
+// where the user-visible argument is a number, not a path. Returns ""
+// for anything that doesn't resolve to a filesystem path (sockets,
+// pipes, deleted files whose symlink contains " (deleted)").
+func readFdPath(pid, fd int) string {
+	if fd < 0 {
+		return ""
+	}
+	link, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/%d", pid, fd))
+	if err != nil {
+		return ""
+	}
+	// /proc/.../fd uses [...] for anon and pipe:/socket:/anon_inode:
+	// prefixes for kernel-side things we can't own.
+	if strings.HasPrefix(link, "pipe:") ||
+		strings.HasPrefix(link, "socket:") ||
+		strings.HasPrefix(link, "anon_inode:") ||
+		strings.HasPrefix(link, "[") {
+		return ""
+	}
+	// Deleted but still-open files show up as "<path> (deleted)".
+	if i := strings.LastIndex(link, " (deleted)"); i > 0 {
+		link = link[:i]
+	}
+	if !strings.HasPrefix(link, "/") {
+		return ""
+	}
+	return link
 }
 
 // peekString reads a NUL-terminated string from the tracee at addr, up to

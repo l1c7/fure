@@ -38,8 +38,16 @@ func runPtrace(opts Options, backupDir string) (*Result, error) {
 	ppre := make(map[string]*ptracer.PrescanEntry, len(opts.Prescan))
 	for k, v := range opts.Prescan {
 		ppre[k] = &ptracer.PrescanEntry{
-			Exists: v.Exists, SHA256: v.SHA256, Mode: v.Mode,
-			IsDir: v.IsDir, IsLink: v.IsLink, Backup: v.Backup,
+			Exists:   v.Exists,
+			SHA256:   v.SHA256,
+			Mode:     v.Mode,
+			ModeBits: v.ModeBits,
+			IsDir:    v.IsDir,
+			IsLink:   v.IsLink,
+			UID:      v.UID,
+			GID:      v.GID,
+			Xattrs:   v.Xattrs,
+			Backup:   v.Backup,
 		}
 	}
 	res, err := ptracer.Run(ptracer.Options{
@@ -118,12 +126,16 @@ type Options struct {
 // so package tracker doesn't import prescan (would be a cycle; prescan
 // imports tracker for CopyFile).
 type PrescanEntry struct {
-	Exists bool
-	SHA256 string
-	Mode   string
-	IsDir  bool
-	IsLink bool
-	Backup string
+	Exists   bool
+	SHA256   string
+	Mode     string
+	ModeBits os.FileMode
+	IsDir    bool
+	IsLink   bool
+	UID      int
+	GID      int
+	Xattrs   map[string]string
+	Backup   string
 }
 
 type Result struct {

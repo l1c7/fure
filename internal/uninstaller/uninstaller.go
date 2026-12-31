@@ -44,6 +44,9 @@ type Report struct {
 	Drift           []string
 	Missing         []string
 	Errors          []string
+	// StatePreserved is true when errors kept the package dir / backups /
+	// index entry in place for a retry, instead of deleting them.
+	StatePreserved bool
 }
 
 func Uninstall(opts Options) (*Report, error) {
@@ -307,17 +310,46 @@ func Uninstall(opts Options) (*Report, error) {
 	}
 
 	if !opts.DryRun {
-		if err := os.RemoveAll(paths.PackageDir(opts.Name)); err != nil {
-			rep.Errors = append(rep.Errors, fmt.Sprintf("remove package dir: %v", err))
+		// If anything errored during the uninstall — a file couldn't
+		// be deleted, a restore failed, a shared-package check blew
+		// up — keep the package dir, backups, manifest, and index
+		// entry. Those are the only artifacts the user has to retry
+		// with after fixing the root cause. Nuking them on a partial
+		// failure turns a recoverable situation into "orphan files on
+		// disk, no record of what they were, no way to undo." Noisy
+		// warning so the user knows state is intentionally preserved.
+		//
+		// Soft skips (systemd units not stopped, directories not
+		// pruned because they still hold other files) DO count: they
+		// often mean the user has leftover state worth inspecting
+		// before dropping the manifest. If they really want to drop
+		// state anyway, re-running after confirming the leftover
+		// files are gone will succeed cleanly.
+		if len(rep.Errors) > 0 {
+			fmt.Fprintf(opts.Stderr,
+				"fure: %d error(s) during uninstall; package %q preserved so you can retry.\n",
+				len(rep.Errors), opts.Name)
+			fmt.Fprintf(opts.Stderr,
+				"      state at: %s\n", paths.PackageDir(opts.Name))
+			fmt.Fprintf(opts.Stderr,
+				"      to delete state anyway after confirming cleanup: rm -rf %s && fure gc\n",
+				paths.PackageDir(opts.Name))
+			rep.StatePreserved = true
+		} else {
+			if err := os.RemoveAll(paths.PackageDir(opts.Name)); err != nil {
+				rep.Errors = append(rep.Errors, fmt.Sprintf("remove package dir: %v", err))
+				rep.StatePreserved = true
+			} else {
+				_ = manifest.WithIndexLock(func(idx *manifest.Index) error {
+					idx.Remove(opts.Name)
+					return nil
+				})
+				_ = manifest.AppendJournal(manifest.JournalEntry{
+					Time: time.Now().UTC(), Action: "uninstall", Package: opts.Name,
+					Files: len(rep.DeletedFiles),
+				})
+			}
 		}
-		_ = manifest.WithIndexLock(func(idx *manifest.Index) error {
-			idx.Remove(opts.Name)
-			return nil
-		})
-		_ = manifest.AppendJournal(manifest.JournalEntry{
-			Time: time.Now().UTC(), Action: "uninstall", Package: opts.Name,
-			Files: len(rep.DeletedFiles),
-		})
 	}
 
 	if len(svcPlan.units) > 0 {
@@ -471,8 +503,13 @@ func restoreMetadata(f manifest.File, errs *[]string) {
 			*errs = append(*errs, fmt.Sprintf("restore owner %s: %v", f.Path, err))
 		}
 	}
-	if len(f.PreXattrs) > 0 {
-		if err := util.SetXattrs(f.Path, f.PreXattrs); err != nil {
+	// Reconcile xattrs: remove anything the install ADDED on top, set
+	// back anything we recorded as pre-existing. Gate on PreMode being
+	// present — that's our signal that a pre-image was actually
+	// captured (prescan or in-flight snapshot); without it we'd be
+	// stripping xattrs we never had baseline knowledge of.
+	if f.PreMode != "" {
+		if err := util.ReconcileXattrs(f.Path, f.PreXattrs); err != nil {
 			*errs = append(*errs, fmt.Sprintf("restore xattrs %s: %v", f.Path, err))
 		}
 	}

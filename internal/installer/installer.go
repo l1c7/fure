@@ -85,39 +85,47 @@ func Install(opts Options) error {
 	if opts.URL != "" && opts.File != "" {
 		return errors.New("install: pass only one of URL or --from")
 	}
-	if manifest.Exists(opts.Name) {
-		if !opts.Force {
-			return fmt.Errorf("install: package %q already exists; pass --force to reinstall", opts.Name)
-		}
-		fmt.Fprintf(opts.Stdout, "fure: %q exists — uninstalling before reinstall\n", opts.Name)
-		if _, err := uninstaller.Uninstall(uninstaller.Options{
-			Name:   opts.Name,
-			Force:  true, // ignore drift during a reinstall
-			Stdout: opts.Stdout,
-			Stderr: opts.Stderr,
-		}); err != nil {
-			return fmt.Errorf("pre-reinstall uninstall: %w", err)
-		}
+	// Download + validate into a staging directory BEFORE touching the
+	// existing install. A failed download, a hash/sig/VT reject, or a
+	// user "no" at the confirm prompt leaves the current package
+	// untouched. Only once every pre-run check passes do we uninstall
+	// the old one and rename staging into place.
+	oldExists := manifest.Exists(opts.Name)
+	if oldExists && !opts.Force {
+		return fmt.Errorf("install: package %q already exists; pass --force to reinstall", opts.Name)
 	}
 	if err := paths.EnsureLayout(); err != nil {
 		return err
 	}
 
-	pkgDir := paths.PackageDir(opts.Name)
-	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+	// Staging dir is a sibling of the real package dir, so the final
+	// os.Rename is same-filesystem and atomic. Name starts with `.`
+	// so `fure list` (which skips dot entries) ignores it.
+	stagingDir, err := os.MkdirTemp(paths.PackagesDir(), ".staging-"+opts.Name+"-")
+	if err != nil {
 		return err
 	}
-
-	// If we abort before the manifest is written, scrub pkgDir rather
-	// than leaving a half-package on disk that `list` would surface.
-	manifestWritten := false
+	promoted := false
 	defer func() {
-		if !manifestWritten {
-			os.RemoveAll(pkgDir)
+		if !promoted {
+			os.RemoveAll(stagingDir)
 		}
 	}()
 
-	scriptPath := filepath.Join(pkgDir, "install.sh")
+	// Everything below uses stagingDir. After validation we rename to
+	// the real package dir and keep using that path.
+	scriptPath := filepath.Join(stagingDir, "install.sh")
+	pkgDir := stagingDir
+	_ = pkgDir // overwritten after promotion; referenced later
+	manifestWritten := false
+	defer func() {
+		// Final package-dir cleanup if the manifest never got written
+		// AFTER promotion. Pre-promotion cleanup is handled by the
+		// staging defer above.
+		if promoted && !manifestWritten {
+			os.RemoveAll(paths.PackageDir(opts.Name))
+		}
+	}()
 
 	apiKey := os.Getenv("FURE_VT_API_KEY")
 	vtEnabled := !opts.NoVT && apiKey != ""
@@ -269,6 +277,33 @@ func Install(opts Options) error {
 				return "--from " + opts.File
 			}())
 	}
+
+	// Every pre-run check has passed. Now it's safe to tear down the
+	// old install (if --force) and promote the staging directory to
+	// the real package directory. From here on, pkgDir and scriptPath
+	// point at the real locations.
+	if oldExists {
+		fmt.Fprintf(opts.Stdout, "fure: %q exists — uninstalling before reinstall\n", opts.Name)
+		rep, err := uninstaller.Uninstall(uninstaller.Options{
+			Name:   opts.Name,
+			Force:  true, // ignore drift during a reinstall
+			Stdout: opts.Stdout,
+			Stderr: opts.Stderr,
+		})
+		if err != nil {
+			return fmt.Errorf("pre-reinstall uninstall: %w", err)
+		}
+		if rep != nil && rep.StatePreserved {
+			return fmt.Errorf("pre-reinstall uninstall of %q had errors; state preserved so you can inspect it. Fix those first and try again.", opts.Name)
+		}
+	}
+	realPkgDir := paths.PackageDir(opts.Name)
+	if err := os.Rename(stagingDir, realPkgDir); err != nil {
+		return fmt.Errorf("promote staging dir: %w", err)
+	}
+	promoted = true
+	pkgDir = realPkgDir
+	scriptPath = filepath.Join(pkgDir, "install.sh")
 
 	// Resolve the "effective" home: SUDO_USER's home when we're root via sudo,
 	// otherwise $HOME. This keeps prescan, the install child's $HOME, and

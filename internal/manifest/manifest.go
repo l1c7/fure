@@ -172,6 +172,9 @@ func (m *Manifest) Write() error {
 }
 
 func Load(name string) (*Manifest, error) {
+	if err := paths.ValidName(name); err != nil {
+		return nil, err
+	}
 	b, err := os.ReadFile(filepath.Join(paths.PackageDir(name), "manifest.json"))
 	if err != nil {
 		return nil, err
@@ -184,11 +187,23 @@ func Load(name string) (*Manifest, error) {
 }
 
 func Exists(name string) bool {
+	if err := paths.ValidName(name); err != nil {
+		return false
+	}
 	_, err := os.Stat(filepath.Join(paths.PackageDir(name), "manifest.json"))
 	return err == nil
 }
 
-func BackupDir(name string) string { return filepath.Join(paths.PackageDir(name), "backups") }
+// BackupDir returns the backup directory for a package. Panics on an
+// invalid name — the ValidName backstop inside paths.PackageDir
+// catches it too, but surfacing it here gives a clearer stack trace
+// when a caller forgets to validate first.
+func BackupDir(name string) string {
+	if err := paths.ValidName(name); err != nil {
+		panic("manifest.BackupDir: " + err.Error())
+	}
+	return filepath.Join(paths.PackageDir(name), "backups")
+}
 
 // -------------- index --------------
 

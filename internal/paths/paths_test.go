@@ -53,3 +53,54 @@ func TestLayoutPaths(t *testing.T) {
 		t.Fatalf("IndexFile: %s", IndexFile())
 	}
 }
+
+func TestValidName(t *testing.T) {
+	ok := []string{"foo", "bun", "node-18.0.0", "oh-my-zsh", "v0.6.0", "a", "a_b-c.d"}
+	bad := []string{
+		"",                 // empty
+		".",                // reserved
+		"..",               // reserved — would traverse
+		"../victim",        // traversal
+		"foo/bar",          // path separator
+		"/absolute",        // path separator
+		"foo\x00bar",       // null byte
+		"-dash",            // leading dash
+		".hidden",          // leading dot
+		"foo bar",          // whitespace
+		"foo;rm -rf /",     // shell metachars
+		"日本",             // non-ASCII
+		strings.Repeat("a", 129), // too long
+	}
+	for _, n := range ok {
+		if err := ValidName(n); err != nil {
+			t.Errorf("ValidName(%q) rejected: %v", n, err)
+		}
+	}
+	for _, n := range bad {
+		if err := ValidName(n); err == nil {
+			t.Errorf("ValidName(%q) accepted — should have rejected", n)
+		} else if !IsInvalidName(err) {
+			t.Errorf("ValidName(%q) err not IsInvalidName: %v", n, err)
+		}
+	}
+}
+
+func TestPackageDirPanicsOnTraversal(t *testing.T) {
+	t.Setenv("FURE_HOME", "/tmp/fure-x")
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("PackageDir(\"../victim\") did not panic; directory traversal still possible")
+		}
+	}()
+	_ = PackageDir("../victim")
+}
+
+func TestSandboxDirPanicsOnTraversal(t *testing.T) {
+	t.Setenv("FURE_HOME", "/tmp/fure-x")
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("SandboxDir(\"../victim\") did not panic")
+		}
+	}()
+	_ = SandboxDir("../victim")
+}

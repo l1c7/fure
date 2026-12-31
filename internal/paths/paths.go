@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -38,15 +39,84 @@ func DataDir() string {
 	return filepath.Join(base, "fure")
 }
 
-func PackagesDir() string           { return filepath.Join(DataDir(), "packages") }
-func PackageDir(name string) string { return filepath.Join(PackagesDir(), name) }
-func IndexFile() string             { return filepath.Join(DataDir(), "index.json") }
+func PackagesDir() string { return filepath.Join(DataDir(), "packages") }
+func IndexFile() string   { return filepath.Join(DataDir(), "index.json") }
 
 // SandboxesDir is the parent of per-package persistent overlay dirs used
 // by `fure install --sandbox` and `fure run`. Each sandbox is a self-
 // contained tree under SandboxesDir()/<name>.
-func SandboxesDir() string          { return filepath.Join(DataDir(), "sandboxes") }
-func SandboxDir(name string) string { return filepath.Join(SandboxesDir(), name) }
+func SandboxesDir() string { return filepath.Join(DataDir(), "sandboxes") }
+
+// PackageDir and SandboxDir compose a path under the fure store from a
+// package/sandbox name. They apply the same validation as ValidName and
+// PANIC on invalid input: an unvalidated name can let an attacker use
+// "../foo" to make fure read or delete directories outside its store.
+// Callers that accept names from the user should call ValidName first
+// and surface a clean error; these functions are defense-in-depth.
+func PackageDir(name string) string {
+	if err := ValidName(name); err != nil {
+		panic("paths.PackageDir: " + err.Error())
+	}
+	return filepath.Join(PackagesDir(), name)
+}
+
+func SandboxDir(name string) string {
+	if err := ValidName(name); err != nil {
+		panic("paths.SandboxDir: " + err.Error())
+	}
+	return filepath.Join(SandboxesDir(), name)
+}
+
+// ValidName enforces the one place that answers "is this a legal
+// package or sandbox name?". A name is a single path segment that
+// starts with an alphanumeric and is otherwise alphanumeric, dot,
+// underscore, or hyphen. Explicitly rejects the empty string, path
+// separators, "." and "..", leading dot/dash, and any non-ASCII.
+//
+// This matches what common installers actually use (bun, uv, nvm,
+// oh-my-zsh, node-18.0.0, etc.) and refuses everything a
+// directory-traversal attack needs.
+func ValidName(name string) error {
+	if name == "" {
+		return errInvalidName("empty")
+	}
+	if name == "." || name == ".." {
+		return errInvalidName("reserved")
+	}
+	if len(name) > 128 {
+		return errInvalidName("too long (max 128 chars)")
+	}
+	c := name[0]
+	if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+		return errInvalidName("must start with a letter or digit")
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c >= 'A' && c <= 'Z':
+		case c >= 'a' && c <= 'z':
+		case c >= '0' && c <= '9':
+		case c == '.' || c == '_' || c == '-':
+		default:
+			return errInvalidName("contains illegal character " + strconv.Quote(string(c)))
+		}
+	}
+	return nil
+}
+
+type invalidNameError struct{ reason string }
+
+func (e invalidNameError) Error() string {
+	return "invalid name: " + e.reason + " — names must match [A-Za-z0-9][A-Za-z0-9._-]*"
+}
+
+func errInvalidName(reason string) error { return invalidNameError{reason} }
+
+// IsInvalidName reports whether err came from ValidName.
+func IsInvalidName(err error) bool {
+	_, ok := err.(invalidNameError)
+	return ok
+}
 
 func EnsureLayout() error {
 	return os.MkdirAll(PackagesDir(), 0o755)

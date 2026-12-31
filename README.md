@@ -196,7 +196,11 @@ A persistent isolation layer for scripts you want to **run** without
 them touching the host. Think Flatpak for `curl | bash`:
 
 ```bash
-fure sandbox install bun https://bun.sh/install --entry /root/.bun/bin/bun
+# Installers that need to reach the network for their payloads
+# (nearly every real one) must opt in with --net=share:
+fure sandbox install bun https://bun.sh/install \
+    --entry /root/.bun/bin/bun --net=share
+
 fure sandbox run bun --version                 # runs inside the sandbox
 fure sandbox run bun install react             # state persists across runs
 fure sandbox list
@@ -211,8 +215,12 @@ What the sandbox gives the install:
   stable mount point for installers that honor a prefix env var.
 - **Read-only host** for /usr, /etc, /bin, /lib* — scripts can
   execute system tools but can't modify them.
-- **Isolated network** by default (`--net=none`), or `--net=share`
-  to join the host network namespace.
+- **Network**: opt-in only. The default `--net=none` isolates the
+  sandbox from any network, which is the right default for a
+  self-contained artifact but means a real installer download step
+  will fail DNS. Pass `--net=share` to join the host network
+  namespace for the install (and later `fure sandbox run`), or
+  pre-fetch the script with `--from FILE`.
 - **Isolated /tmp, /run, /var** (tmpfs, discarded on sandbox exit).
 
 Honest limit: installers that insist on writing to `/usr/local` or
@@ -371,20 +379,28 @@ sudo fure uninstall foo
 
 - **x86_64 Linux only.** ARM64 is one syscall-number table and a
   register shim away.
-- **Side effects outside the filesystem aren't tracked.** Spawned
-  daemons, enabled systemd units, cron jobs — fure only reverses
-  writes. Check `fure uninstall --dry-run` to see what it will touch.
+- **Side effects aren't *reversed*, only recorded.** Spawned daemons,
+  loaded kernel modules, enabled systemd units, `useradd`/`iptables`/
+  `modprobe` invocations, new listeners, outbound connects, and file
+  capabilities are all captured on the manifest and re-printed at
+  uninstall as a "here's what won't be auto-undone" list. `fure
+  uninstall` reverses filesystem changes; undoing network/service
+  state is on you.
 - **Shared files between packages** are refcounted — uninstalling one
   package won't delete a file another installed package also claims.
-- **Ownership changes aren't tracked.** `chmod` is recorded and
-  reversed by `--restore-modified`; `chown`/`chgrp` and xattrs are not
-  — uninstall won't restore the original owner.
 - **`mmap`-based writes are visible via the preceding `openat`**, so
   classification is correct (we know the file was modified) but the
   moment-of-change may be slightly after the open. The pre-image
   snapshot still runs at `openat` entry, so backup content is right.
 - **External SIGKILL** on fure (OOM, `kill -9`) can leave a package
   dir behind without an index entry. Run `fure gc` to sweep them.
+- **Daemon-spawning installs** (`setsid`, double-fork, nohup) that
+  outlive the install process are visible — fure records the daemon
+  — but they aren't killed on uninstall. Kill them yourself if the
+  manifest's `spawned_daemons` list still names a live PID.
+- **io_uring is invisible to ptrace.** Modern git (used by some
+  installers' clone steps) uses io_uring; fure warns at install
+  time, and in that case the file list is a lower bound.
 
 ## Branches
 

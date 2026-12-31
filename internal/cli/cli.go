@@ -273,6 +273,9 @@ func cmdAdopt(args []string) error {
 		return errors.New("adopt: missing <name> (try `fure discover`)")
 	}
 	name := positionals[0]
+	if err := paths.ValidName(name); err != nil {
+		return fmt.Errorf("adopt: %w", err)
+	}
 	home := paths.EffectiveHome()
 
 	// Re-run scan so we don't trust a stale discovery and so we report
@@ -377,6 +380,9 @@ func cmdSandboxInstall(args []string) error {
 		return errors.New("sandbox install: missing <name>")
 	}
 	name := positionals[0]
+	if err := paths.ValidName(name); err != nil {
+		return fmt.Errorf("sandbox install: %w", err)
+	}
 	url := ""
 	if *from == "" {
 		if len(positionals) < 2 {
@@ -446,6 +452,9 @@ func cmdSandboxRun(args []string) error {
 	}
 	if name == "" {
 		return errors.New("sandbox run: missing <name>")
+	}
+	if err := paths.ValidName(name); err != nil {
+		return fmt.Errorf("sandbox run: %w", err)
 	}
 	return sandbox.Run(sandbox.RunOpts{
 		Name:   name,
@@ -517,6 +526,9 @@ func cmdSandboxUninstall(args []string) error {
 		return errors.New("sandbox uninstall: missing <name>")
 	}
 	name := args[0]
+	if err := paths.ValidName(name); err != nil {
+		return fmt.Errorf("sandbox uninstall: %w", err)
+	}
 	if err := sandbox.Uninstall(name); err != nil {
 		return err
 	}
@@ -557,6 +569,9 @@ func cmdInstall(args []string) error {
 		return errors.New("install: missing <name>")
 	}
 	name := positionals[0]
+	if err := paths.ValidName(name); err != nil {
+		return fmt.Errorf("install: %w", err)
+	}
 	url := ""
 	if *from == "" {
 		if len(positionals) < 2 {
@@ -983,6 +998,9 @@ func cmdUpgrade(args []string) error {
 		return errors.New("upgrade: missing <name>")
 	}
 	name := positionals[0]
+	if err := paths.ValidName(name); err != nil {
+		return fmt.Errorf("upgrade: %w", err)
+	}
 	m, err := manifest.Load(name)
 	if err != nil {
 		return err
@@ -1227,6 +1245,9 @@ func cmdUninstall(args []string) error {
 	}
 	if len(positionals) == 0 {
 		return errors.New("uninstall: missing <name>")
+	}
+	if err := paths.ValidName(positionals[0]); err != nil {
+		return fmt.Errorf("uninstall: %w", err)
 	}
 	_, err := uninstaller.Uninstall(uninstaller.Options{
 		Name:             positionals[0],

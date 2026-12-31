@@ -183,3 +183,30 @@ func SetXattrs(path string, xa map[string]string) error {
 	}
 	return first
 }
+
+// ReconcileXattrs makes path's xattrs match want exactly: removes every
+// xattr currently present but not in want, then sets every xattr in
+// want. Call it when uninstalling a Modified entry whose pre-image
+// state was captured — the install may have ADDED an xattr the file
+// never had, and a plain SetXattrs(want) wouldn't undo that.
+//
+// Returns the first error encountered while still trying the rest,
+// so a single failing xattr doesn't block the others.
+func ReconcileXattrs(path string, want map[string]string) error {
+	var first error
+	cur, _ := readXattrs(path)
+	for name := range cur {
+		if _, keep := want[name]; keep {
+			continue
+		}
+		if err := syscall.Removexattr(path, name); err != nil {
+			if first == nil {
+				first = err
+			}
+		}
+	}
+	if err := SetXattrs(path, want); err != nil && first == nil {
+		first = err
+	}
+	return first
+}

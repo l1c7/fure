@@ -21,12 +21,19 @@ import (
 
 // Entry records a pre-install reference for one path.
 type Entry struct {
-	Path   string
-	Exists bool
-	SHA256 string
-	Mode   string
-	IsDir  bool
-	IsLink bool
+	Path     string
+	Exists   bool
+	SHA256   string
+	Mode     string      // formatted "0%o", for display + manifest round-trip
+	ModeBits os.FileMode // raw bits, for the tracer's PreMode synthesis
+	IsDir    bool
+	IsLink   bool
+	UID      int
+	GID      int
+	// Xattrs: name → hex-encoded bytes. Captured so uninstall can undo
+	// xattrs installers add on top of dotfiles (security.capability,
+	// user.* tags, etc.).
+	Xattrs map[string]string
 	// Backup is the relative filename under the manifest's backup dir
 	// where the pre-image bytes live. Empty if the file didn't exist or
 	// was a directory / link / unreadable.
@@ -85,8 +92,12 @@ func Run(home, backupDir string) (map[string]*Entry, error) {
 		}
 		e.Exists = true
 		e.Mode = fmt.Sprintf("0%o", uint32(st.Mode))
+		e.ModeBits = st.Mode
 		e.IsDir = st.IsDir
 		e.IsLink = st.IsLink
+		e.UID = st.UID
+		e.GID = st.GID
+		e.Xattrs = st.Xattrs
 
 		if !st.IsDir && !st.IsLink {
 			if h, _ := util.SHA256File(abs); h != "" {
