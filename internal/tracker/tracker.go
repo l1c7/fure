@@ -73,6 +73,7 @@ func runPtrace(opts Options, backupDir string) (*Result, error) {
 		SideEffects:      res.SideEffects,
 		SideEffectCalls:  res.SideEffectCalls,
 		OutboundConnects: res.OutboundConnects,
+		SpawnedDaemons:   res.SpawnedDaemons,
 	}, nil
 }
 
@@ -154,6 +155,7 @@ type Result struct {
 	SideEffects      map[string]int
 	SideEffectCalls  []manifest.SideEffectCall
 	OutboundConnects []manifest.OutboundConnect
+	SpawnedDaemons   []manifest.Daemon
 }
 
 func Run(opts Options, backupDir string) (*Result, error) {

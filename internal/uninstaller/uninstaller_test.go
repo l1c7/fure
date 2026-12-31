@@ -41,6 +41,105 @@ func newPkg(t *testing.T, name string, files []manifest.File) {
 	_ = idx.Save()
 }
 
+// TestRestoreMetadataIgnoresZeroMode is the regression test for the
+// chmod-to-000 bug. A manifest entry with PreMode="00" (which used to
+// show up when the installer's prescan→tracker conversion dropped the
+// ModeBits field) must NOT trigger chmod(path, 0000); the file keeps
+// its on-disk mode and its xattrs stay intact.
+func TestRestoreMetadataIgnoresZeroMode(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "rc")
+	if err := os.WriteFile(path, []byte("content\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	// Mimic a manifest that got written with a zero PreMode. The
+	// literal shape "00" is what the dropped-ModeBits bug produced;
+	// "0" and "000" are included so a future change to the %o
+	// formatter can't sneak past the guard.
+	cases := []string{"0", "00", "000"}
+	for _, bad := range cases {
+		var errs []string
+		restoreMetadata(manifest.File{Path: path, PreMode: bad}, &errs)
+		if len(errs) != 0 {
+			t.Errorf("PreMode=%q unexpected errors: %v", bad, errs)
+		}
+		st, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := st.Mode().Perm(); got != 0o640 {
+			t.Errorf("PreMode=%q caused chmod to %o (want 0640)", bad, got)
+		}
+	}
+}
+
+// TestRestoreMetadataAppliesRealMode covers the happy path — a real
+// mode string ("0644") does drive chmod, so the zero-guard didn't
+// over-fire. Complement to TestRestoreMetadataIgnoresZeroMode.
+func TestRestoreMetadataAppliesRealMode(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "rc")
+	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var errs []string
+	restoreMetadata(manifest.File{Path: path, PreMode: "0644"}, &errs)
+	if len(errs) != 0 {
+		t.Errorf("unexpected errors: %v", errs)
+	}
+	st, _ := os.Stat(path)
+	if st.Mode().Perm() != 0o644 {
+		t.Errorf("mode = %o, want 0644", st.Mode().Perm())
+	}
+}
+
+// TestUninstallPreservesStateOnError puts the manifest into a state
+// where the file delete must fail (parent dir is 0555), then confirms
+// (a) rep.Errors is populated, (b) rep.StatePreserved flips on, and
+// (c) the package dir on disk is NOT removed — so cmdUninstall's
+// `len(rep.Errors) > 0 → return err` branch has a real condition to
+// trip, which is what gives scripts a non-zero exit on partial
+// failure.
+func TestUninstallPreservesStateOnError(t *testing.T) {
+	home := setupTempHome(t)
+	sb := t.TempDir()
+
+	parent := filepath.Join(sb, "ro")
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(parent, "f")
+	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Chmod parent to read-only so unlink will fail with EACCES.
+	if err := os.Chmod(parent, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(parent, 0o755) })
+
+	files := []manifest.File{
+		{Path: file, Op: manifest.Created, Mode: "0644"},
+	}
+	newPkg(t, "broken", files)
+
+	var out, errBuf bytes.Buffer
+	rep, err := Uninstall(Options{Name: "broken", Stdout: &out, Stderr: &errBuf})
+	if err != nil {
+		t.Fatalf("Uninstall itself errored: %v", err)
+	}
+	if len(rep.Errors) == 0 {
+		t.Fatal("expected rep.Errors to be populated by the delete failure")
+	}
+	if !rep.StatePreserved {
+		t.Error("StatePreserved should be true when any file op errored")
+	}
+	// Package dir on disk must still exist for the retry path.
+	if _, err := os.Stat(filepath.Join(home, "packages", "broken", "manifest.json")); err != nil {
+		t.Errorf("package state was deleted despite errors: %v", err)
+	}
+}
+
 func TestUninstallDeletesCreatedAndPrunesDirs(t *testing.T) {
 	setupTempHome(t)
 	sandbox := t.TempDir()

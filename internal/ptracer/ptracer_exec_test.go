@@ -143,27 +143,74 @@ func TestRunRecordsChmod(t *testing.T) {
 	}
 }
 
-// TestRunTimeoutKillsDetachedDaemon is the regression test for the
-// "daemon-spawning installs hang + leave stopped orphans" bug. It
-// runs a script that spawns a backgrounded sleep in its own session
-// (so the pgid kill misses it), with a tight --timeout. The tracer
-// must return promptly AND kill the detached tracee.
-func TestRunTimeoutKillsDetachedDaemon(t *testing.T) {
+// TestRunSetsidDetachesDaemon is the success path for the daemon
+// handling: an install that setsid-detaches a child must return
+// promptly (NOT wait for the daemon to exit), and the manifest must
+// record the daemon on SpawnedDaemons. Regression against the
+// earlier behavior where detached children blocked the tracer
+// loop indefinitely.
+func TestRunSetsidDetachesDaemon(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no /bin/sh available")
 	}
 	if _, err := exec.LookPath("setsid"); err != nil {
-		t.Skip("setsid not available on this system")
+		t.Skip("setsid not available")
 	}
 	work := t.TempDir()
 	backup := t.TempDir()
 	allowTempDir(t, work)
 
-	// Write the daemon's PID to a known path so we can verify kill.
 	pidfile := filepath.Join(work, "daemon.pid")
 	script := "setsid /bin/sh -c 'echo $$ > " + pidfile + "; sleep 60' &\n" +
-		"sleep 0.2\n" +
+		"sleep 0.3\n" +
 		"exit 0\n"
+
+	start := time.Now()
+	res, err := Run(Options{
+		Command: []string{"/bin/sh", "-c", script},
+		WorkDir: work,
+		// No timeout — the install must return on its own.
+	}, backup)
+	elapsed := time.Since(start)
+
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if elapsed > 10*time.Second {
+		t.Fatalf("Run hung — took %v; setsid detach didn't release the daemon", elapsed)
+	}
+	if res.ExitErr != nil {
+		t.Errorf("ExitErr = %v, want nil (install exited 0)", res.ExitErr)
+	}
+	if len(res.SpawnedDaemons) == 0 {
+		t.Errorf("SpawnedDaemons empty; setsid handler should have recorded the daemon")
+	}
+
+	// Clean up the still-running daemon.
+	if pid, _ := os.ReadFile(pidfile); len(pid) > 0 {
+		pidStr := strings.TrimSpace(string(pid))
+		_ = exec.Command("kill", "-9", pidStr).Run()
+	}
+}
+
+// TestRunTimeoutKillsBackgroundedChild covers the kill-all-on-
+// timeout path for a child that does NOT setsid — a plain
+// backgrounded shell job that'd otherwise outlive the script.
+// Regression against "kill only the original pgid misses detached
+// tracees" (the setsid case is covered above; this one is the
+// non-setsid daemon that's still a ptrace tracee at timeout).
+func TestRunTimeoutKillsBackgroundedChild(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no /bin/sh available")
+	}
+	work := t.TempDir()
+	backup := t.TempDir()
+	allowTempDir(t, work)
+
+	pidfile := filepath.Join(work, "child.pid")
+	script := "(echo $$ > " + pidfile + "; sleep 60) &\n" +
+		"sleep 0.2\n" +
+		"wait\n"
 
 	start := time.Now()
 	res, err := Run(Options{
@@ -176,31 +223,19 @@ func TestRunTimeoutKillsDetachedDaemon(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	// Must return within a hair over the timeout. Generous bound
-	// because CI runners are noisy.
 	if elapsed > 10*time.Second {
 		t.Fatalf("Run hung — took %v (timeout was 2s)", elapsed)
 	}
-	// ExitErr should name the timeout; the tracer itself should
-	// NOT return a Go error.
 	if res.ExitErr == nil || !strings.Contains(res.ExitErr.Error(), "timed out") {
 		t.Errorf("ExitErr = %v, want a timeout error", res.ExitErr)
 	}
-
-	// Give the kernel a tick to finish the kill.
 	time.Sleep(200 * time.Millisecond)
-
-	// Read the daemon pid and check it's gone. If our killAll fix
-	// isn't working the detached sleep will still be alive for ~60s.
-	pid, _ := os.ReadFile(pidfile)
-	if len(pid) == 0 {
-		t.Skip("daemon didn't write its pid in time; nothing to assert")
-	}
-	pidStr := strings.TrimSpace(string(pid))
-	if err := exec.Command("kill", "-0", pidStr).Run(); err == nil {
-		// kill -0 succeeded → process still alive. Clean up and fail.
-		_ = exec.Command("kill", "-9", pidStr).Run()
-		t.Errorf("detached daemon pid %s survived the timeout — killAll didn't reach it", pidStr)
+	if pid, _ := os.ReadFile(pidfile); len(pid) > 0 {
+		pidStr := strings.TrimSpace(string(pid))
+		if err := exec.Command("kill", "-0", pidStr).Run(); err == nil {
+			_ = exec.Command("kill", "-9", pidStr).Run()
+			t.Errorf("backgrounded child pid %s survived the timeout", pidStr)
+		}
 	}
 }
 

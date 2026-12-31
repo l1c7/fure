@@ -490,7 +490,19 @@ func Uninstall(opts Options) (*Report, error) {
 // entry back onto f.Path. Each sub-step errors independently so a chmod
 // failure doesn't stop an xattr restore. Errors are appended to errs.
 func restoreMetadata(f manifest.File, errs *[]string) {
-	if f.PreMode != "" {
+	// hasRealPreMode guards every metadata branch below. A string
+	// that parses to octal 0 ("", "0", "00", "0o0", …) means "the
+	// recorded pre-image carries no useful mode info" — most often
+	// a plumbing bug where ModeBits never got piped through. Treat
+	// that the same as no pre-image: don't chmod to 000, don't
+	// reconcile xattrs against a zero baseline, don't chown. The
+	// explicit bug this guards against: installer.go's
+	// prescan.Entry -> tracker.PrescanEntry conversion once dropped
+	// the ModeBits field, so every prescanned .bashrc got
+	// pre_mode:"00" on the manifest, and uninstall --restore-
+	// modified chmod'd them all to 000 (and stripped every xattr).
+	hasRealPreMode := f.PreMode != "" && !isZeroMode(f.PreMode)
+	if hasRealPreMode {
 		if err := chmodFromString(f.Path, f.PreMode); err != nil {
 			*errs = append(*errs, fmt.Sprintf("restore mode %s: %v", f.Path, err))
 		}
@@ -498,21 +510,27 @@ func restoreMetadata(f manifest.File, errs *[]string) {
 	// Only chown if we have a usable non-zero uid/gid. 0,0 is ambiguous —
 	// could be "unset" or "really root" — and we almost always run as the
 	// owner anyway, so changing to 0 silently would be the wrong move.
-	if (f.PreUID != 0 || f.PreGID != 0) && os.Geteuid() == 0 {
+	if hasRealPreMode && (f.PreUID != 0 || f.PreGID != 0) && os.Geteuid() == 0 {
 		if err := os.Lchown(f.Path, f.PreUID, f.PreGID); err != nil {
 			*errs = append(*errs, fmt.Sprintf("restore owner %s: %v", f.Path, err))
 		}
 	}
-	// Reconcile xattrs: remove anything the install ADDED on top, set
-	// back anything we recorded as pre-existing. Gate on PreMode being
-	// present — that's our signal that a pre-image was actually
-	// captured (prescan or in-flight snapshot); without it we'd be
-	// stripping xattrs we never had baseline knowledge of.
-	if f.PreMode != "" {
+	// Reconcile xattrs only when we actually have a baseline. Without
+	// hasRealPreMode a Reconcile(..., nil) would strip every xattr on
+	// the file unconditionally — which was the second half of the
+	// chmod-to-000 regression.
+	if hasRealPreMode {
 		if err := util.ReconcileXattrs(f.Path, f.PreXattrs); err != nil {
 			*errs = append(*errs, fmt.Sprintf("restore xattrs %s: %v", f.Path, err))
 		}
 	}
+}
+
+// isZeroMode reports whether a recorded PreMode string represents
+// mode 0 — the shape it takes when the plumbing dropped it.
+func isZeroMode(mode string) bool {
+	n, err := strconv.ParseUint(mode, 8, 32)
+	return err == nil && n == 0
 }
 
 // chmodFromString parses an octal mode string ("0644") and applies it.

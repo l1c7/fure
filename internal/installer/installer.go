@@ -332,9 +332,24 @@ func Install(opts Options) error {
 	}
 	trackerPrescan := make(map[string]*tracker.PrescanEntry, len(prescanMap))
 	for p, e := range prescanMap {
+		// Every new field added to prescan.Entry MUST be forwarded
+		// here. Dropping ModeBits/UID/GID/Xattrs silently sinks the
+		// tracer's PreMode stamp to 0 (string form "00"), which
+		// uninstall --restore-modified then applies as chmod(path,
+		// 0000). ReconcileXattrs(path, nil) also strips every
+		// xattr on top. Regression test:
+		// TestRestoreDotfilePreservesMode.
 		trackerPrescan[p] = &tracker.PrescanEntry{
-			Exists: e.Exists, SHA256: e.SHA256, Mode: e.Mode,
-			IsDir: e.IsDir, IsLink: e.IsLink, Backup: e.Backup,
+			Exists:   e.Exists,
+			SHA256:   e.SHA256,
+			Mode:     e.Mode,
+			ModeBits: e.ModeBits,
+			IsDir:    e.IsDir,
+			IsLink:   e.IsLink,
+			UID:      e.UID,
+			GID:      e.GID,
+			Xattrs:   e.Xattrs,
+			Backup:   e.Backup,
 		}
 	}
 
@@ -380,7 +395,27 @@ func Install(opts Options) error {
 			ownedPaths[f.Path] = true
 		}
 	}
+	// Daemons come from two sources:
+	//   (a) The tracer PTRACE_DETACHed the tracee when it called
+	//       setsid. That list is authoritative (we saw the actual
+	//       syscall) and arrives on res.SpawnedDaemons.
+	//   (b) sysobs post-snapshot spots any pid reparented to init
+	//       with a cmdline matching an owned path — catches
+	//       daemons that detached via a different idiom (double-
+	//       fork without setsid, systemd --user run) that the
+	//       tracer didn't recognize.
+	// Merge; dedupe by pid.
 	daemons := sysobs.SpawnedDaemons(preSys, ownedPaths)
+	seenDaemons := map[int]bool{}
+	for _, d := range daemons {
+		seenDaemons[d.PID] = true
+	}
+	for _, d := range res.SpawnedDaemons {
+		if !seenDaemons[d.PID] {
+			daemons = append(daemons, d)
+			seenDaemons[d.PID] = true
+		}
+	}
 	// File capabilities: scan every CREATED executable for the xattr.
 	var capCandidates []string
 	for _, f := range res.Files {
@@ -521,6 +556,15 @@ func Install(opts Options) error {
 		if m.InstallFailed {
 			fmt.Fprintln(opts.Stdout, "the manifest records what was observed so you can still uninstall; re-run with --force after fixing the cause")
 		}
+	}
+	// Scripting signal: when the install script exited non-zero
+	// (bad hash, timeout, killed by the tracee, …), propagate as a
+	// Go error so main returns exit code 1. The manifest still
+	// landed on disk — the user can `fure uninstall` to clean up.
+	// Previously we returned nil here and the user's CI saw a 0
+	// exit despite "install script exited non-zero" on stderr.
+	if res.ExitErr != nil {
+		return fmt.Errorf("install %q: %w", opts.Name, res.ExitErr)
 	}
 	return nil
 }

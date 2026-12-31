@@ -1249,7 +1249,7 @@ func cmdUninstall(args []string) error {
 	if err := paths.ValidName(positionals[0]); err != nil {
 		return fmt.Errorf("uninstall: %w", err)
 	}
-	_, err := uninstaller.Uninstall(uninstaller.Options{
+	rep, err := uninstaller.Uninstall(uninstaller.Options{
 		Name:             positionals[0],
 		RestoreModified:  *restore,
 		Force:            *force,
@@ -1259,7 +1259,18 @@ func cmdUninstall(args []string) error {
 		Stdout:           os.Stdout,
 		Stderr:           os.Stderr,
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	// A partial uninstall (any rep.Errors, which also flips
+	// StatePreserved) must surface as a non-zero exit so --json
+	// pipelines and CI don't silently pass over "1 error(s)
+	// ... package preserved". The headline message already went
+	// to stderr; the error here is the scripting signal.
+	if rep != nil && len(rep.Errors) > 0 {
+		return fmt.Errorf("uninstall of %q finished with %d error(s)", positionals[0], len(rep.Errors))
+	}
+	return nil
 }
 
 // cmdDrift reports what has changed on disk since a package was installed:

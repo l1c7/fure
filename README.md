@@ -394,10 +394,16 @@ sudo fure uninstall foo
   snapshot still runs at `openat` entry, so backup content is right.
 - **External SIGKILL** on fure (OOM, `kill -9`) can leave a package
   dir behind without an index entry. Run `fure gc` to sweep them.
-- **Daemon-spawning installs** (`setsid`, double-fork, nohup) that
-  outlive the install process are visible — fure records the daemon
-  — but they aren't killed on uninstall. Kill them yourself if the
-  manifest's `spawned_daemons` list still names a live PID.
+- **Daemon-spawning installs** (`setsid`-detached children, `nohup`,
+  double-fork) are handled: at the `setsid(2)` syscall, fure
+  `PTRACE_DETACH`es the tracee so the install can finish instead
+  of blocking on the daemon's lifetime, records the pid + comm +
+  cmdline on `spawned_daemons`, and surfaces them at install time.
+  A daemon that detaches via a different idiom and isn't recognized
+  by the tracer is still picked up by the post-install `/proc`
+  diff (pid reparented to init, cmdline references an owned path).
+  Caveat: `fure uninstall` does NOT kill daemons it recorded — kill
+  them yourself if `fure show <name>` still lists a live PID.
 - **io_uring is invisible to ptrace.** Modern git (used by some
   installers' clone steps) uses io_uring; fure warns at install
   time, and in that case the file list is a lower bound.

@@ -76,6 +76,11 @@ type Result struct {
 	SideEffects      map[string]int
 	SideEffectCalls  []manifest.SideEffectCall
 	OutboundConnects []manifest.OutboundConnect
+	// SpawnedDaemons: tracees the install called setsid on. We
+	// PTRACE_DETACH at that point so the install can complete
+	// instead of waiting for the daemon; the pid lives on,
+	// orphaned to init.
+	SpawnedDaemons []manifest.Daemon
 }
 
 type op string
@@ -380,6 +385,9 @@ func Run(opts Options, backupDir string) (*Result, error) {
 		})
 		result.OutboundConnects = out
 	}
+	if len(st.daemons) > 0 {
+		result.SpawnedDaemons = append([]manifest.Daemon(nil), st.daemons...)
+	}
 	return result, nil
 }
 
@@ -404,6 +412,7 @@ type state struct {
 	sideEffects      map[string]int            // state-changing binaries invoked with call count
 	sideEffectCalls  []manifest.SideEffectCall // the same binaries, with argv recorded
 	outboundConnects map[string]manifest.OutboundConnect // dedupe: "family|addr|port"
+	daemons          []manifest.Daemon                   // tracees we PTRACE_DETACHed on setsid
 }
 
 // maxBackupBytes mirrors tracker.maxBackupBytes; kept local to avoid a
@@ -605,6 +614,33 @@ func entrySyscall(st *state, t *tracee, r *regs) {
 		// can't see with ptrace. Record it; the install proceeds but the
 		// manifest will warn that what we tracked may be incomplete.
 		noteIoUring(st)
+	case sysSetsid:
+		// setsid is the "I am becoming a daemon" signal. Without
+		// this handler, the tracer waits for every tracee to exit
+		// before returning — a long-lived daemon (sleep 86400,
+		// systemd user units, etc.) blocks the install indefinitely
+		// even though its PID 1 has already finished. Fix:
+		// snapshot the tracee's identity now, PTRACE_DETACH, and
+		// drop it from st.tracees so the wait loop stops expecting
+		// its events. The daemon survives, orphaned to init, and
+		// shows up on the manifest's SpawnedDaemons list.
+		//
+		// We never detach the root tracee: it's running the install
+		// script itself and a shell's own session setup must not
+		// make us lose track of its children.
+		if t.pid != st.rootPID {
+			noteDaemonDetach(st, t.pid)
+			_ = syscall.PtraceDetach(t.pid)
+			st.mu.Lock()
+			delete(st.tracees, t.pid)
+			st.mu.Unlock()
+			// Clear pending syscall bookkeeping; exitSyscall
+			// won't run for this tracee anymore.
+			t.pendingOp = ""
+			t.pendingOp2 = ""
+			t.pendingSyscall = 0
+			return
+		}
 	case sysExecve, sysExecveat:
 		var argvPtr uint64
 		if num == sysExecveat {
@@ -1298,6 +1334,28 @@ func sideEffectBinary(argv0 string) string {
 func noteIoUring(st *state) {
 	st.mu.Lock()
 	st.ioUringSeen = true
+	st.mu.Unlock()
+}
+
+// noteDaemonDetach records a tracee we're about to PTRACE_DETACH on
+// setsid. Reads /proc/<pid>/{comm,cmdline} while the tracee is still
+// stopped — once it resumes, those files could change (exec, etc.).
+func noteDaemonDetach(st *state, pid int) {
+	comm := ""
+	if b, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid)); err == nil {
+		comm = strings.TrimSpace(string(b))
+	}
+	cmdline := ""
+	if b, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid)); err == nil {
+		// cmdline is argv joined by NULs.
+		cmdline = strings.TrimRight(strings.ReplaceAll(string(b), "\x00", " "), " ")
+	}
+	st.mu.Lock()
+	st.daemons = append(st.daemons, manifest.Daemon{
+		PID:     pid,
+		Comm:    comm,
+		Cmdline: cmdline,
+	})
 	st.mu.Unlock()
 }
 
