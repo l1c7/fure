@@ -1,0 +1,243 @@
+//go:build linux && amd64
+
+package ptracer
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/l1c7/fure/internal/manifest"
+)
+
+// allowTempDir makes IsBlacklisted return false for paths under dir
+// for the duration of the test, so the tracer actually records what
+// our fixtures touch. Without this the tracer silently drops /tmp
+// paths on the ground that they're transient state.
+func allowTempDir(t *testing.T, dir string) {
+	t.Helper()
+	prev := os.Getenv("FURE_ALLOW_PREFIXES")
+	if err := os.Setenv("FURE_ALLOW_PREFIXES", dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Setenv("FURE_ALLOW_PREFIXES", prev) })
+}
+
+func findFile(files []manifest.File, path string) (manifest.File, bool) {
+	for _, f := range files {
+		if f.Path == path {
+			return f, true
+		}
+	}
+	return manifest.File{}, false
+}
+
+// TestRunCapturesCreateModifyDelete execs a short shell script under
+// the tracer and verifies the manifest records a Created + a
+// Modified + a Deleted entry with correct hashes and pre-images.
+// This is the smoke test for the whole tracer path.
+func TestRunCapturesCreateModifyDelete(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no /bin/sh available")
+	}
+	work := t.TempDir()
+	backup := t.TempDir()
+	allowTempDir(t, work)
+
+	created := filepath.Join(work, "fresh.txt")
+	modified := filepath.Join(work, "existing.txt")
+	deleted := filepath.Join(work, "goner.txt")
+
+	if err := os.WriteFile(modified, []byte("baseline\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(deleted, []byte("delete-me\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	script := "set -e\n" +
+		"echo new > " + created + "\n" +
+		"echo added >> " + modified + "\n" +
+		"rm " + deleted + "\n"
+
+	res, err := Run(Options{
+		Command: []string{"/bin/sh", "-c", script},
+		WorkDir: work,
+	}, backup)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.ExitErr != nil {
+		t.Fatalf("install script errored: %v", res.ExitErr)
+	}
+
+	// Created.
+	if f, ok := findFile(res.Files, created); !ok {
+		t.Errorf("no manifest entry for %s", created)
+	} else if f.Op != manifest.Created {
+		t.Errorf("%s Op = %q, want Created", created, f.Op)
+	} else if f.SHA256 == "" {
+		t.Errorf("%s has no SHA256", created)
+	}
+
+	// Modified.
+	if f, ok := findFile(res.Files, modified); !ok {
+		t.Errorf("no manifest entry for %s", modified)
+	} else {
+		if f.Op != manifest.Modified {
+			t.Errorf("%s Op = %q, want Modified", modified, f.Op)
+		}
+		if f.PreSHA256 == "" || f.PostSHA256 == "" {
+			t.Errorf("%s missing hashes pre=%q post=%q", modified, f.PreSHA256, f.PostSHA256)
+		}
+		if f.PreSHA256 == f.PostSHA256 {
+			t.Errorf("%s pre and post hash identical; should differ after >>", modified)
+		}
+	}
+
+	// Deleted.
+	if f, ok := findFile(res.Files, deleted); !ok {
+		t.Errorf("no manifest entry for %s", deleted)
+	} else if f.Op != manifest.Deleted {
+		t.Errorf("%s Op = %q, want Deleted", deleted, f.Op)
+	}
+}
+
+// TestRunRecordsChmod exercises the chmod path (sysChmod + the new
+// sysFchmod/sysFchmodat2 handlers). Running chmod on a tracked file
+// should surface as a Modified entry with PreMode set.
+func TestRunRecordsChmod(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no /bin/sh available")
+	}
+	work := t.TempDir()
+	backup := t.TempDir()
+	allowTempDir(t, work)
+
+	target := filepath.Join(work, "f")
+	if err := os.WriteFile(target, []byte("x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := Run(Options{
+		Command: []string{"/bin/sh", "-c", "chmod 0755 " + target},
+		WorkDir: work,
+	}, backup)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	f, ok := findFile(res.Files, target)
+	if !ok {
+		t.Fatalf("no entry for chmodded file %s", target)
+	}
+	if f.Op != manifest.Modified {
+		t.Errorf("Op = %q, want Modified", f.Op)
+	}
+	if f.PreMode == "" {
+		t.Errorf("PreMode empty; chmod path didn't capture pre-image metadata")
+	}
+}
+
+// TestRunTimeoutKillsDetachedDaemon is the regression test for the
+// "daemon-spawning installs hang + leave stopped orphans" bug. It
+// runs a script that spawns a backgrounded sleep in its own session
+// (so the pgid kill misses it), with a tight --timeout. The tracer
+// must return promptly AND kill the detached tracee.
+func TestRunTimeoutKillsDetachedDaemon(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no /bin/sh available")
+	}
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid not available on this system")
+	}
+	work := t.TempDir()
+	backup := t.TempDir()
+	allowTempDir(t, work)
+
+	// Write the daemon's PID to a known path so we can verify kill.
+	pidfile := filepath.Join(work, "daemon.pid")
+	script := "setsid /bin/sh -c 'echo $$ > " + pidfile + "; sleep 60' &\n" +
+		"sleep 0.2\n" +
+		"exit 0\n"
+
+	start := time.Now()
+	res, err := Run(Options{
+		Command: []string{"/bin/sh", "-c", script},
+		WorkDir: work,
+		Timeout: 2 * time.Second,
+	}, backup)
+	elapsed := time.Since(start)
+
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	// Must return within a hair over the timeout. Generous bound
+	// because CI runners are noisy.
+	if elapsed > 10*time.Second {
+		t.Fatalf("Run hung — took %v (timeout was 2s)", elapsed)
+	}
+	// ExitErr should name the timeout; the tracer itself should
+	// NOT return a Go error.
+	if res.ExitErr == nil || !strings.Contains(res.ExitErr.Error(), "timed out") {
+		t.Errorf("ExitErr = %v, want a timeout error", res.ExitErr)
+	}
+
+	// Give the kernel a tick to finish the kill.
+	time.Sleep(200 * time.Millisecond)
+
+	// Read the daemon pid and check it's gone. If our killAll fix
+	// isn't working the detached sleep will still be alive for ~60s.
+	pid, _ := os.ReadFile(pidfile)
+	if len(pid) == 0 {
+		t.Skip("daemon didn't write its pid in time; nothing to assert")
+	}
+	pidStr := strings.TrimSpace(string(pid))
+	if err := exec.Command("kill", "-0", pidStr).Run(); err == nil {
+		// kill -0 succeeded → process still alive. Clean up and fail.
+		_ = exec.Command("kill", "-9", pidStr).Run()
+		t.Errorf("detached daemon pid %s survived the timeout — killAll didn't reach it", pidStr)
+	}
+}
+
+// TestRunCtxCancelKillsEverything mirrors the timeout test but drives
+// termination through opts.Ctx cancellation (how fure forwards SIGINT
+// from the outer process). Same expectation: the Run must return
+// promptly and the tracee tree must be dead.
+func TestRunCtxCancelKillsEverything(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no /bin/sh available")
+	}
+	work := t.TempDir()
+	backup := t.TempDir()
+	allowTempDir(t, work)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	// Cancel in 500ms while the install sleeps forever.
+	go func() {
+		time.Sleep(500 * time.Millisecond)
+		cancel()
+	}()
+
+	start := time.Now()
+	res, err := Run(Options{
+		Command: []string{"/bin/sh", "-c", "sleep 60"},
+		WorkDir: work,
+		Ctx:     ctx,
+	}, backup)
+	elapsed := time.Since(start)
+
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if elapsed > 10*time.Second {
+		t.Fatalf("Run hung after ctx cancel — took %v", elapsed)
+	}
+	if res.ExitErr == nil || !strings.Contains(res.ExitErr.Error(), "interrupted") {
+		t.Errorf("ExitErr = %v, want an interruption error", res.ExitErr)
+	}
+}

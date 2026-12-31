@@ -1,0 +1,125 @@
+package sandbox
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/l1c7/fure/internal/paths"
+)
+
+func withTempFureHome(t *testing.T) string {
+	t.Helper()
+	d := t.TempDir()
+	t.Setenv("FURE_HOME", d)
+	return d
+}
+
+// TestUninstallRejectsInvalidName is the regression test for the
+// "fure sandbox uninstall ../../victim" attack vector. The name
+// goes through paths.ValidName before any os.RemoveAll can run, so
+// a traversal name returns an error and touches nothing.
+func TestUninstallRejectsInvalidName(t *testing.T) {
+	root := withTempFureHome(t)
+	victim := filepath.Join(filepath.Dir(root), "victim")
+	if err := os.MkdirAll(victim, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(victim) })
+	if err := os.WriteFile(filepath.Join(victim, "sentinel"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []string{"../victim", "../../victim", "", "..", ".", "foo/bar", "name with space"}
+	for _, bad := range cases {
+		err := Uninstall(bad)
+		if err == nil {
+			t.Errorf("Uninstall(%q) returned nil, expected invalid-name error", bad)
+			continue
+		}
+		if !strings.Contains(err.Error(), "invalid name") {
+			t.Errorf("Uninstall(%q) err = %v, want \"invalid name\" wrapped", bad, err)
+		}
+	}
+	// Sentinel must survive.
+	if _, err := os.Stat(filepath.Join(victim, "sentinel")); err != nil {
+		t.Fatalf("victim sentinel gone after refused uninstall: %v", err)
+	}
+}
+
+// TestUninstallMissingIsNoOp confirms uninstalling a name that
+// doesn't exist on disk returns nil, not an error. (CLI code relies
+// on this being idempotent for cleanup paths.)
+func TestUninstallMissingIsNoOp(t *testing.T) {
+	withTempFureHome(t)
+	if err := Uninstall("not-installed"); err != nil {
+		t.Errorf("Uninstall of missing sandbox should be nil, got %v", err)
+	}
+}
+
+// TestListEmpty confirms List returns (nil, nil) when no sandboxes
+// exist — the CLI uses an empty slice plus no error to mean "show
+// the 'nothing installed' message".
+func TestListEmpty(t *testing.T) {
+	withTempFureHome(t)
+	names, err := List()
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(names) != 0 {
+		t.Errorf("List on empty store: got %v, want []", names)
+	}
+}
+
+// TestSaveAndLoadMetadata exercises the pure persistence path without
+// bwrap. Build a metadata struct, save it, load it back, and verify
+// every field round-trips through the fure.json on disk.
+func TestSaveAndLoadMetadata(t *testing.T) {
+	withTempFureHome(t)
+	name := "testpkg"
+	if err := os.MkdirAll(paths.SandboxDir(name), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	want := Metadata{
+		Name:         name,
+		Source:       "https://example.com/install.sh",
+		InstalledAt:  now,
+		ScriptSHA256: "deadbeef",
+		Entry:        "/opt/testpkg/bin/testpkg",
+		InstallRC:    0,
+		NetDefault:   "share",
+	}
+	if err := saveMetadata(name, want); err != nil {
+		t.Fatalf("saveMetadata: %v", err)
+	}
+	got, err := loadMetadata(name)
+	if err != nil {
+		t.Fatalf("loadMetadata: %v", err)
+	}
+	if got.Name != want.Name || got.Source != want.Source ||
+		!got.InstalledAt.Equal(want.InstalledAt) ||
+		got.ScriptSHA256 != want.ScriptSHA256 ||
+		got.Entry != want.Entry || got.InstallRC != want.InstallRC ||
+		got.NetDefault != want.NetDefault {
+		t.Errorf("metadata round-trip mismatch:\n got %+v\nwant %+v", *got, want)
+	}
+}
+
+// TestLoadMetadataRejectsInvalidName belts-and-braces: loadMetadata
+// must not even attempt to open a path with a traversal name.
+func TestLoadMetadataRejectsInvalidName(t *testing.T) {
+	withTempFureHome(t)
+	_, err := loadMetadata("../etc")
+	if err == nil || !strings.Contains(err.Error(), "invalid name") {
+		t.Errorf("loadMetadata err = %v, want invalid-name error", err)
+	}
+	// Specifically NOT an os.ReadFile error — the validation must
+	// bail BEFORE the file open.
+	if errors.Is(err, os.ErrNotExist) {
+		t.Errorf("loadMetadata reached disk before name validation; err = %v", err)
+	}
+}
