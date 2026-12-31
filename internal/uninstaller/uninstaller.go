@@ -176,6 +176,33 @@ func Uninstall(opts Options) (*Report, error) {
 				rep.SkippedModified = append(rep.SkippedModified, f.Path)
 				continue
 			}
+			// Line-level revert path first: it works whether or not we
+			// have a whole-file backup. This matters both for normal
+			// installs (to preserve user edits above/below our block)
+			// AND for adopted entries (which have AddedLines but no
+			// backup — the pre-image is forever gone).
+			if len(f.AddedLines) > 0 {
+				if opts.DryRun {
+					rep.Restored = append(rep.Restored, f.Path)
+					continue
+				}
+				if ok, err := removeAppendedLines(f.Path, f.AddedLines); err == nil && ok {
+					// Mode/owner/xattrs still need to roll back — the install
+					// may have both appended AND chmod'd.
+					restoreMetadata(f, &rep.Errors)
+					rep.Restored = append(rep.Restored, f.Path)
+					continue
+				}
+				// Line-level revert didn't apply (user reformatted the
+				// block). If we have a whole-file backup we'll try that
+				// next; otherwise the adopted entry has nothing more we
+				// can do, so report it and move on without a fatal.
+				if f.Backup == "" {
+					rep.SkippedModified = append(rep.SkippedModified, f.Path)
+					fmt.Fprintf(opts.Stderr, "fure: %s: AddedLines block didn't match current content; leaving file untouched\n", f.Path)
+					continue
+				}
+			}
 			// Metadata-only change: no file backup, but we have mode/owner/
 			// xattrs to restore.
 			if f.Backup == "" && (f.PreMode != "" || f.PreUID != 0 || f.PreGID != 0 || len(f.PreXattrs) > 0) {
@@ -199,21 +226,6 @@ func Uninstall(opts Options) (*Report, error) {
 			if opts.DryRun {
 				rep.Restored = append(rep.Restored, f.Path)
 				continue
-			}
-			// Line-level revert path: if we recorded the exact lines
-			// appended during install, remove only those from the file's
-			// current content. Preserves anything the user added between
-			// install and uninstall. Falls back to whole-file restore if
-			// the diff didn't cleanly apply.
-			if len(f.AddedLines) > 0 {
-				if ok, err := removeAppendedLines(f.Path, f.AddedLines); err == nil && ok {
-					// Mode/owner/xattrs still need to roll back — the install
-					// may have both appended AND chmod'd.
-					restoreMetadata(f, &rep.Errors)
-					rep.Restored = append(rep.Restored, f.Path)
-					continue
-				}
-				// otherwise fall through to whole-file restore
 			}
 			src := filepath.Join(manifest.BackupDir(opts.Name), f.Backup)
 			if err := tracker.CopyFile(src, f.Path); err != nil {

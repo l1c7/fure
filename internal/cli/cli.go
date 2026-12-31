@@ -16,6 +16,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/l1c7/fure/internal/discover"
 	"github.com/l1c7/fure/internal/installer"
 	"github.com/l1c7/fure/internal/lockfile"
 	"github.com/l1c7/fure/internal/manifest"
@@ -48,6 +49,10 @@ Usage:
   fure drift <name>                report files changed/added since install
       --roots PATHS                  colon-separated extra dirs to scan
       --all                          scan every installed package
+  fure discover                    find curl|bash installs that pre-date fure
+      --all                          also list ones fure already manages
+  fure adopt <name>                bring a discovered install into fure's ledger
+      --yes                          don't prompt
   fure dryrun <name> <url|FILE>    run install in a bwrap sandbox; nothing persists
   fure sandbox install <name> <url|--from FILE>
                                    install into a persistent overlay sandbox
@@ -153,9 +158,183 @@ func Run(args []string) error {
 		return cmdLock(args[1:])
 	case "sandbox":
 		return cmdSandbox(args[1:])
+	case "discover":
+		return cmdDiscover(args[1:])
+	case "adopt":
+		return cmdAdopt(args[1:])
 	default:
 		return fmt.Errorf("unknown command %q (try `fure help`)", args[0])
 	}
+}
+
+// cmdDiscover walks the registry of known curl|bash installers and
+// reports which ones exist on this system that fure didn't install.
+// With --all it also shows installers fure already manages.
+func cmdDiscover(args []string) error {
+	fs := flag.NewFlagSet("discover", flag.ContinueOnError)
+	all := fs.Bool("all", false, "include installers fure already manages")
+	emitJSON := fs.Bool("json", false, "one JSON row per discovery")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	home := paths.EffectiveHome()
+	ds := discover.Scan(home)
+	if !*all {
+		filtered := ds[:0]
+		for _, d := range ds {
+			if !d.InFure {
+				filtered = append(filtered, d)
+			}
+		}
+		ds = filtered
+	}
+	if *emitJSON {
+		type row struct {
+			Name        string    `json:"name"`
+			Homepage    string    `json:"homepage,omitempty"`
+			Roots       []string  `json:"roots"`
+			Executable  string    `json:"executable,omitempty"`
+			SizeBytes   int64     `json:"size_bytes"`
+			Mtime       time.Time `json:"mtime,omitempty"`
+			Files       int       `json:"files"`
+			DotfileMods []string  `json:"dotfile_mods,omitempty"`
+			InFure      bool      `json:"in_fure"`
+			Adoptable   bool      `json:"adoptable"`
+		}
+		rows := make([]row, 0, len(ds))
+		for _, d := range ds {
+			var mods []string
+			for _, m := range d.DotfileMods {
+				mods = append(mods, m.Path)
+			}
+			rows = append(rows, row{
+				Name: d.Entry.Name, Homepage: d.Entry.Homepage,
+				Roots: d.FoundRoots, Executable: d.ExecutableAt,
+				SizeBytes: d.SizeBytes, Mtime: d.Mtime,
+				Files:       len(d.Files),
+				DotfileMods: mods,
+				InFure:      d.InFure,
+				Adoptable:   !d.InFure,
+			})
+		}
+		return writeJSON(rows)
+	}
+	if len(ds) == 0 {
+		fmt.Println("(no untracked curl|bash installs found)")
+		return nil
+	}
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "NAME\tSTATUS\tFILES\tSIZE\tAGE\tROOTS\tDOTFILES")
+	for _, d := range ds {
+		status := "adoptable"
+		if d.InFure {
+			status = "managed"
+		}
+		roots := strings.Join(d.FoundRoots, ",")
+		if roots == "" && d.ExecutableAt != "" {
+			roots = d.ExecutableAt
+		}
+		var dfs []string
+		for _, m := range d.DotfileMods {
+			dfs = append(dfs, filepath.Base(m.Path))
+		}
+		age := "-"
+		if !d.Mtime.IsZero() {
+			age = time.Since(d.Mtime).Round(time.Hour).String()
+		}
+		fmt.Fprintf(w, "%s\t%s\t%d\t%s\t%s\t%s\t%s\n",
+			d.Entry.Name, status, len(d.Files),
+			humanBytes(d.SizeBytes), age,
+			roots, strings.Join(dfs, ","))
+	}
+	if err := w.Flush(); err != nil {
+		return err
+	}
+	fmt.Println()
+	fmt.Println("to bring one under fure's ledger: fure adopt <name>")
+	fmt.Println("then: fure files <name> / fure uninstall <name> --restore-modified")
+	return nil
+}
+
+// cmdAdopt builds a synthetic manifest for a discovered install so
+// the normal uninstall/verify/files commands work on it. Not a
+// retroactive pre-image capture — we can't re-create what was in
+// the user's .bashrc before bun appended its PATH stanza — but good
+// enough that `fure uninstall --restore-modified` will remove the
+// files AND strip the known marker block from the dotfiles.
+func cmdAdopt(args []string) error {
+	positionals, flags := splitPositionalFlags(args, nil)
+	fs := flag.NewFlagSet("adopt", flag.ContinueOnError)
+	yes := fs.Bool("yes", false, "skip confirmation prompt")
+	if err := fs.Parse(flags); err != nil {
+		return err
+	}
+	if len(positionals) == 0 {
+		return errors.New("adopt: missing <name> (try `fure discover`)")
+	}
+	name := positionals[0]
+	home := paths.EffectiveHome()
+
+	// Re-run scan so we don't trust a stale discovery and so we report
+	// exactly what will be adopted.
+	var found *discover.Discovery
+	for _, d := range discover.Scan(home) {
+		if d.Entry.Name == name {
+			d := d
+			found = &d
+			break
+		}
+	}
+	if found == nil {
+		return fmt.Errorf("adopt: %q not found by discover", name)
+	}
+	if found.InFure {
+		return fmt.Errorf("adopt: %q is already managed by fure", name)
+	}
+
+	// Summary before committing.
+	fmt.Printf("fure: adopting %q (%d files, %s, %d dotfile(s) with markers)\n",
+		name, len(found.Files), humanBytes(found.SizeBytes), len(found.DotfileMods))
+	for _, r := range found.FoundRoots {
+		fmt.Printf("  root: %s\n", r)
+	}
+	if found.ExecutableAt != "" {
+		fmt.Printf("  exec: %s\n", found.ExecutableAt)
+	}
+	for _, df := range found.DotfileMods {
+		fmt.Printf("  %s: +%d line(s) will be reverted on uninstall\n",
+			df.Path, len(df.AddedLines))
+	}
+	if !*yes {
+		fmt.Print("proceed? [y/N] ")
+		var ans string
+		fmt.Scanln(&ans)
+		if !strings.EqualFold(strings.TrimSpace(ans), "y") {
+			return errors.New("aborted")
+		}
+	}
+
+	if err := paths.EnsureLayout(); err != nil {
+		return err
+	}
+	m := found.BuildManifest()
+	if err := m.Write(); err != nil {
+		return err
+	}
+	if err := manifest.WithIndexLock(func(idx *manifest.Index) error {
+		idx.Upsert(m)
+		return nil
+	}); err != nil {
+		return err
+	}
+	_ = manifest.AppendJournal(manifest.JournalEntry{
+		Time: time.Now().UTC(), Action: "install", Package: name,
+		Source: found.Entry.Homepage, Files: len(m.Files),
+		Note: "adopted (pre-fure install)",
+	})
+	fmt.Printf("fure: adopted %q — %d entries recorded\n", name, len(m.Files))
+	fmt.Printf("to remove:  fure uninstall %s --restore-modified\n", name)
+	return nil
 }
 
 // cmdSandbox dispatches sandbox subcommands: install, run, list, uninstall.

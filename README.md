@@ -103,6 +103,47 @@ first.
   fure drift --all --json | jq '.[].new[]'
   ```
 
+## Discovering installs that pre-date fure
+
+fure only tracks what it was present for. For curl|bash tools you
+already installed before trying fure, there's `fure discover`:
+
+```
+$ fure discover
+NAME    STATUS     FILES  SIZE     AGE    ROOTS            DOTFILES
+bun     adoptable  2641   143 MiB  12d    ~/.bun           .bashrc,.zshrc
+nvm     adoptable  3428   312 MiB  47d    ~/.nvm           .bashrc
+rustup  adoptable  1823   504 MiB  122d   ~/.cargo,~/.rustup  .bashrc,.zshrc
+ollama  adoptable  77     2.5 GiB  21d    /usr/local/lib/ollama,/usr/share/ollama
+```
+
+It matches a hand-curated registry (bun, uv, deno, rustup, nvm,
+ollama, starship, pyenv, volta, sdkman, oh-my-zsh, pnpm, mise) and
+reports what's present + which shell rc files carry its PATH stanza.
+
+Then `fure adopt <name>` writes a synthetic manifest so the normal
+fure commands work on it:
+
+```
+$ fure adopt bun
+fure: adopting "bun" (2641 files, 143 MiB, 2 dotfile(s) with markers)
+  ~/.bashrc: +3 line(s) will be reverted on uninstall
+  ~/.zshrc: +5 line(s) will be reverted on uninstall
+proceed? [y/N] y
+fure: adopted "bun" — 2648 entries recorded
+
+$ fure uninstall bun --restore-modified
+fure: uninstalled "bun" — … 3 restored, 0 errors
+```
+
+Caveat: adopt is retroactive, so there's no pre-image to restore to.
+The registry carries the install's known marker substrings (e.g.
+`BUN_INSTALL`, `NVM_DIR`, `cargo/env`); `discover` grabs the
+surrounding non-blank block around each marker hit, and `uninstall
+--restore-modified` strips exactly those blocks from the dotfile.
+Your edits above or below the installer's stanza survive. If the
+installer appended lines that don't bear a known marker, those stay.
+
 ## Beyond-filesystem observability
 
 fure records more than just files. These signals are captured during
