@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -488,5 +489,318 @@ fi
 		if _, err := syscall.Getxattr(rc, "user.fure_added", buf); err == nil {
 			t.Error("installer-added xattr user.fure_added survived --restore-modified")
 		}
+	}
+}
+
+// TestInstallAppendSymlinkTracksTarget guards against uninstall deleting a
+// user's symlinked dotfile. Writing through ~/.bashrc -> .dotfiles/bashrc
+// must record the target as MODIFIED, keep the symlink intact, and restore
+// the target's pre-install content with --restore-modified.
+func TestInstallAppendSymlinkTracksTarget(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+	t.Setenv("FURE_USE_STRACE", "")
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	if err := os.MkdirAll(filepath.Join(home, ".dotfiles"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FURE_HOME", filepath.Join(root, "fure"))
+	t.Setenv("HOME", home)
+	t.Setenv("FURE_ALLOW_PREFIXES", home)
+
+	target := filepath.Join(home, ".dotfiles", "bashrc")
+	if err := os.WriteFile(target, []byte("# original\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(home, ".bashrc")
+	if err := os.Symlink(".dotfiles/bashrc", link); err != nil {
+		t.Fatal(err)
+	}
+
+	script := filepath.Join(root, "install.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/bash\nset -e\necho 'export FURE_SYM=1' >> \"$HOME/.bashrc\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	if err := Install(Options{
+		Name: "sym", File: script, Yes: true, Shell: "bash",
+		Stdout: &out, Stderr: &errBuf, Stdin: strings.NewReader(""),
+	}); err != nil {
+		t.Fatalf("install: %v\nstdout: %s\nstderr: %s", err, out.String(), errBuf.String())
+	}
+	m, err := manifest.Load("sym")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var targetEntry *manifest.File
+	for i := range m.Files {
+		f := &m.Files[i]
+		if f.Path == link {
+			t.Errorf("symlink itself recorded in manifest: %+v", *f)
+		}
+		if f.Path == target {
+			targetEntry = f
+		}
+	}
+	if targetEntry == nil {
+		t.Fatalf("symlink target %s missing from manifest; files=%+v", target, m.Files)
+	}
+	if targetEntry.Op != manifest.Modified {
+		t.Fatalf("target Op = %q, want MODIFIED", targetEntry.Op)
+	}
+	if targetEntry.Backup == "" {
+		t.Error("target has no pre-image backup")
+	}
+
+	if _, err := uninstaller.Uninstall(uninstaller.Options{
+		Name: "sym", RestoreModified: true, Stdout: &out, Stderr: &errBuf,
+	}); err != nil {
+		t.Fatalf("uninstall --restore-modified: %v\nstderr: %s", err, errBuf.String())
+	}
+	fi, err := os.Lstat(link)
+	if err != nil {
+		t.Fatalf("symlink was removed by uninstall: %v", err)
+	}
+	if fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf(".bashrc is no longer a symlink after uninstall (mode %v)", fi.Mode())
+	}
+	if got, _ := os.Readlink(link); got != ".dotfiles/bashrc" {
+		t.Errorf("symlink target = %q, want .dotfiles/bashrc", got)
+	}
+	b, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b) != "# original\n" {
+		t.Errorf("target content after restore = %q, want %q", string(b), "# original\n")
+	}
+}
+
+// TestInstallAppendExistingEmptyFileIsModified guards the zero-byte file
+// regression: an existing empty ~/.bashrc appended to by the installer must
+// be MODIFIED (not CREATED) so uninstall restores an empty file with its
+// original mode instead of deleting it.
+func TestInstallAppendExistingEmptyFileIsModified(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+	t.Setenv("FURE_USE_STRACE", "")
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FURE_HOME", filepath.Join(root, "fure"))
+	t.Setenv("HOME", home)
+	t.Setenv("FURE_ALLOW_PREFIXES", home)
+
+	rc := filepath.Join(home, ".bashrc")
+	if err := os.WriteFile(rc, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(root, "install.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/bash\nset -e\necho 'export FURE_EMPTY=1' >> \"$HOME/.bashrc\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	if err := Install(Options{
+		Name: "empty", File: script, Yes: true, Shell: "bash",
+		Stdout: &out, Stderr: &errBuf, Stdin: strings.NewReader(""),
+	}); err != nil {
+		t.Fatalf("install: %v\nstdout: %s\nstderr: %s", err, out.String(), errBuf.String())
+	}
+	m, err := manifest.Load("empty")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entry *manifest.File
+	for i := range m.Files {
+		if m.Files[i].Path == rc {
+			entry = &m.Files[i]
+			break
+		}
+	}
+	if entry == nil {
+		t.Fatalf(".bashrc missing from manifest; files=%+v", m.Files)
+	}
+	if entry.Op != manifest.Modified {
+		t.Fatalf(".bashrc Op = %q, want MODIFIED (empty pre-existing file)", entry.Op)
+	}
+
+	if _, err := uninstaller.Uninstall(uninstaller.Options{
+		Name: "empty", RestoreModified: true, Stdout: &out, Stderr: &errBuf,
+	}); err != nil {
+		t.Fatalf("uninstall --restore-modified: %v\nstderr: %s", err, errBuf.String())
+	}
+	fi, err := os.Stat(rc)
+	if err != nil {
+		t.Fatalf("existing empty .bashrc was deleted: %v", err)
+	}
+	if fi.Size() != 0 {
+		t.Errorf(".bashrc size after restore = %d, want 0", fi.Size())
+	}
+	if got := fi.Mode().Perm(); got != 0o600 {
+		t.Errorf(".bashrc mode after restore = %o, want 0600", got)
+	}
+}
+
+// TestInstallDirectoryRenameTracksContents covers installers that unpack
+// into a temp directory and mv it into place. The tracked children must
+// follow the rename so uninstall removes them instead of leaving payload
+// behind in a "kept" directory.
+func TestInstallDirectoryRenameTracksContents(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+	t.Setenv("FURE_USE_STRACE", "")
+	root := setupSandbox(t)
+	prefix := filepath.Join(root, "prefix")
+	if err := os.MkdirAll(prefix, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FR_PREFIX", prefix)
+	script := filepath.Join(root, "install.sh")
+	body := `#!/bin/bash
+set -e
+mkdir -p "$FR_PREFIX/.tmp-extract/sub"
+echo payload > "$FR_PREFIX/.tmp-extract/sub/file"
+mv "$FR_PREFIX/.tmp-extract" "$FR_PREFIX/.tool"
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	if err := Install(Options{
+		Name: "renamed", File: script, Yes: true, Shell: "bash",
+		Stdout: &out, Stderr: &errBuf, Stdin: strings.NewReader(""),
+	}); err != nil {
+		t.Fatalf("install: %v\nstdout: %s\nstderr: %s", err, out.String(), errBuf.String())
+	}
+	m, err := manifest.Load("renamed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantFile := filepath.Join(prefix, ".tool", "sub", "file")
+	found := false
+	for _, f := range m.Files {
+		if f.Path == wantFile {
+			found = true
+			if f.Op != manifest.Created {
+				t.Errorf("%s Op = %q, want CREATED", wantFile, f.Op)
+			}
+			if f.SHA256 == "" {
+				t.Errorf("%s missing SHA256", wantFile)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("renamed child %s missing from manifest; files=%+v", wantFile, m.Files)
+	}
+
+	if _, err := uninstaller.Uninstall(uninstaller.Options{
+		Name: "renamed", Stdout: &out, Stderr: &errBuf,
+	}); err != nil {
+		t.Fatalf("uninstall: %v\nstderr: %s", err, errBuf.String())
+	}
+	if _, err := os.Stat(wantFile); !os.IsNotExist(err) {
+		t.Errorf("renamed child survived uninstall: stat err = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(prefix, ".tool")); !os.IsNotExist(err) {
+		t.Errorf("renamed directory survived uninstall: stat err = %v", err)
+	}
+}
+
+// TestInstallTracksMetadataOnlyChgrp covers chgrp/chown as a metadata-only
+// modification: previously it produced no manifest entry at all, so
+// uninstall --restore-modified could never restore the group. Skips when
+// the test user has no alternate supplementary group to chgrp to.
+func TestInstallTracksMetadataOnlyChgrp(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+	if _, err := exec.LookPath("chgrp"); err != nil {
+		t.Skip("chgrp not available")
+	}
+	groups, err := os.Getgroups()
+	if err != nil {
+		t.Skipf("cannot list supplementary groups: %v", err)
+	}
+	egid := os.Getegid()
+	altGID := -1
+	for _, g := range groups {
+		if g != egid {
+			altGID = g
+			break
+		}
+	}
+	if altGID < 0 {
+		t.Skip("no alternate supplementary group available for chgrp")
+	}
+	grp, err := user.LookupGroupId(strconv.Itoa(altGID))
+	if err != nil {
+		t.Skipf("cannot resolve group id %d: %v", altGID, err)
+	}
+
+	t.Setenv("FURE_USE_STRACE", "")
+	root := setupSandbox(t)
+	prefix := filepath.Join(root, "prefix")
+	if err := os.MkdirAll(prefix, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FR_PREFIX", prefix)
+	target := filepath.Join(prefix, "meta")
+	if err := os.WriteFile(target, []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(root, "install.sh")
+	body := "#!/bin/bash\nset -e\nchgrp " + grp.Name + " \"$FR_PREFIX/meta\"\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	if err := Install(Options{
+		Name: "meta", File: script, Yes: true, Shell: "bash",
+		Stdout: &out, Stderr: &errBuf, Stdin: strings.NewReader(""),
+	}); err != nil {
+		t.Fatalf("install: %v\nstdout: %s\nstderr: %s", err, out.String(), errBuf.String())
+	}
+	m, err := manifest.Load("meta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entry *manifest.File
+	for i := range m.Files {
+		if m.Files[i].Path == target {
+			entry = &m.Files[i]
+			break
+		}
+	}
+	if entry == nil {
+		t.Fatalf("chgrp-only change produced no manifest entry; files=%+v", m.Files)
+	}
+	if entry.Op != manifest.Modified {
+		t.Errorf("chgrp entry Op = %q, want MODIFIED", entry.Op)
+	}
+	if entry.PreGID != egid {
+		t.Errorf("PreGID = %d, want %d", entry.PreGID, egid)
+	}
+
+	if _, err := uninstaller.Uninstall(uninstaller.Options{
+		Name: "meta", RestoreModified: true, Stdout: &out, Stderr: &errBuf,
+	}); err != nil {
+		t.Fatalf("uninstall --restore-modified: %v\nstderr: %s", err, errBuf.String())
+	}
+	st, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sys, ok := st.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Skip("stat_t unavailable")
+	}
+	if int(sys.Gid) != egid {
+		t.Errorf("gid after --restore-modified = %d, want %d", sys.Gid, egid)
 	}
 }

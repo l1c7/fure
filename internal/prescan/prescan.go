@@ -100,18 +100,48 @@ func Run(home, backupDir string) (map[string]*Entry, error) {
 		e.Xattrs = st.Xattrs
 
 		if !st.IsDir && !st.IsLink {
-			if h, _ := util.SHA256File(abs); h != "" {
-				e.SHA256 = h
-			}
-			name := uniqueBackupName(abs, used)
-			dst := filepath.Join(backupDir, name)
-			if err := tracker.CopyFile(abs, dst); err == nil {
-				e.Backup = name
+			captureRegular(e, abs, backupDir, used)
+		} else if st.IsLink {
+			// Writes through a symlinked dotfile land on the link target,
+			// and the tracer now resolves to that target path. Seed a
+			// trusted pre-image for the target too (Exists=false if the
+			// link dangles) so append/write through the link gets the same
+			// race-free baseline as a regular dotfile.
+			target := util.ResolveSymlinks(abs, true)
+			if target != "" && target != abs {
+				if _, exists := out[target]; !exists {
+					te := &Entry{Path: target}
+					if tst, err := util.Stat(target); err == nil {
+						te.Exists = true
+						te.Mode = fmt.Sprintf("0%o", uint32(tst.Mode))
+						te.ModeBits = tst.Mode
+						te.IsDir = tst.IsDir
+						te.IsLink = tst.IsLink
+						te.UID = tst.UID
+						te.GID = tst.GID
+						te.Xattrs = tst.Xattrs
+						if !tst.IsDir && !tst.IsLink {
+							captureRegular(te, target, backupDir, used)
+						}
+					}
+					out[target] = te
+				}
 			}
 		}
 		out[abs] = e
 	}
 	return out, nil
+}
+
+func captureRegular(e *Entry, path, backupDir string, used map[string]int) {
+	if h, _ := util.SHA256File(path); h != "" {
+		e.SHA256 = h
+	}
+	name := uniqueBackupName(path, used)
+	dst := filepath.Join(backupDir, name)
+	if err := tracker.CopyFile(path, dst); err == nil {
+		e.Backup = name
+	}
 }
 
 // uniqueBackupName produces a filename for one path inside backupDir.

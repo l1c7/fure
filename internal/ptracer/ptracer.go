@@ -636,7 +636,7 @@ func entrySyscall(st *state, t *tracee, r *regs) {
 		if !anyWriteFlag(flags) {
 			return
 		}
-		path := resolveAt(t, dirfd, rawPath)
+		path := util.ResolveSymlinks(resolveAt(t, dirfd, rawPath), true)
 		if path == "" {
 			return
 		}
@@ -676,7 +676,7 @@ func entrySyscall(st *state, t *tracee, r *regs) {
 			}
 		}
 	case sysCreat:
-		path := resolveAbs(t, peekString(t.pid, uintptr(argAt(r, 0))))
+		path := util.ResolveSymlinks(resolveAbs(t, peekString(t.pid, uintptr(argAt(r, 0)))), true)
 		if path == "" {
 			return
 		}
@@ -684,7 +684,7 @@ func entrySyscall(st *state, t *tracee, r *regs) {
 		t.pendingOp = opCreate
 		snapshotIfNew(st, path)
 	case sysMkdirat:
-		path := resolveAt(t, int64(argAt(r, 0)), peekString(t.pid, uintptr(argAt(r, 1))))
+		path := util.ResolveSymlinks(resolveAt(t, int64(argAt(r, 0)), peekString(t.pid, uintptr(argAt(r, 1)))), false)
 		if path == "" {
 			return
 		}
@@ -692,7 +692,7 @@ func entrySyscall(st *state, t *tracee, r *regs) {
 		t.pendingOp = opMkdir
 		snapshotIfNew(st, path)
 	case sysMkdir:
-		path := resolveAbs(t, peekString(t.pid, uintptr(argAt(r, 0))))
+		path := util.ResolveSymlinks(resolveAbs(t, peekString(t.pid, uintptr(argAt(r, 0)))), false)
 		if path == "" {
 			return
 		}
@@ -700,7 +700,7 @@ func entrySyscall(st *state, t *tracee, r *regs) {
 		t.pendingOp = opMkdir
 		snapshotIfNew(st, path)
 	case sysUnlinkat:
-		path := resolveAt(t, int64(argAt(r, 0)), peekString(t.pid, uintptr(argAt(r, 1))))
+		path := util.ResolveSymlinks(resolveAt(t, int64(argAt(r, 0)), peekString(t.pid, uintptr(argAt(r, 1)))), false)
 		if path == "" {
 			return
 		}
@@ -708,7 +708,7 @@ func entrySyscall(st *state, t *tracee, r *regs) {
 		t.pendingOp = opUnlink
 		snapshotIfNew(st, path)
 	case sysUnlink, sysRmdir:
-		path := resolveAbs(t, peekString(t.pid, uintptr(argAt(r, 0))))
+		path := util.ResolveSymlinks(resolveAbs(t, peekString(t.pid, uintptr(argAt(r, 0)))), false)
 		if path == "" {
 			return
 		}
@@ -716,8 +716,8 @@ func entrySyscall(st *state, t *tracee, r *regs) {
 		t.pendingOp = opUnlink
 		snapshotIfNew(st, path)
 	case sysRenameat, sysRenameat2:
-		src := resolveAt(t, int64(argAt(r, 0)), peekString(t.pid, uintptr(argAt(r, 1))))
-		dst := resolveAt(t, int64(argAt(r, 2)), peekString(t.pid, uintptr(argAt(r, 3))))
+		src := util.ResolveSymlinks(resolveAt(t, int64(argAt(r, 0)), peekString(t.pid, uintptr(argAt(r, 1)))), false)
+		dst := util.ResolveSymlinks(resolveAt(t, int64(argAt(r, 2)), peekString(t.pid, uintptr(argAt(r, 3)))), false)
 		t.pendingPath = src
 		t.pendingOp = opRenameSrc
 		t.pendingPath2 = dst
@@ -729,8 +729,8 @@ func entrySyscall(st *state, t *tracee, r *regs) {
 			snapshotIfNew(st, dst)
 		}
 	case sysRename:
-		src := resolveAbs(t, peekString(t.pid, uintptr(argAt(r, 0))))
-		dst := resolveAbs(t, peekString(t.pid, uintptr(argAt(r, 1))))
+		src := util.ResolveSymlinks(resolveAbs(t, peekString(t.pid, uintptr(argAt(r, 0)))), false)
+		dst := util.ResolveSymlinks(resolveAbs(t, peekString(t.pid, uintptr(argAt(r, 1)))), false)
 		t.pendingPath = src
 		t.pendingOp = opRenameSrc
 		t.pendingPath2 = dst
@@ -742,7 +742,7 @@ func entrySyscall(st *state, t *tracee, r *regs) {
 			snapshotIfNew(st, dst)
 		}
 	case sysSymlinkat:
-		dst := resolveAt(t, int64(argAt(r, 1)), peekString(t.pid, uintptr(argAt(r, 2))))
+		dst := util.ResolveSymlinks(resolveAt(t, int64(argAt(r, 1)), peekString(t.pid, uintptr(argAt(r, 2)))), false)
 		if dst == "" {
 			return
 		}
@@ -750,7 +750,7 @@ func entrySyscall(st *state, t *tracee, r *regs) {
 		t.pendingOp = opLinkDst
 		snapshotIfNew(st, dst)
 	case sysSymlink:
-		dst := resolveAbs(t, peekString(t.pid, uintptr(argAt(r, 1))))
+		dst := util.ResolveSymlinks(resolveAbs(t, peekString(t.pid, uintptr(argAt(r, 1)))), false)
 		if dst == "" {
 			return
 		}
@@ -758,7 +758,7 @@ func entrySyscall(st *state, t *tracee, r *regs) {
 		t.pendingOp = opLinkDst
 		snapshotIfNew(st, dst)
 	case sysLinkat:
-		dst := resolveAt(t, int64(argAt(r, 2)), peekString(t.pid, uintptr(argAt(r, 3))))
+		dst := util.ResolveSymlinks(resolveAt(t, int64(argAt(r, 2)), peekString(t.pid, uintptr(argAt(r, 3)))), false)
 		if dst == "" {
 			return
 		}
@@ -766,7 +766,7 @@ func entrySyscall(st *state, t *tracee, r *regs) {
 		t.pendingOp = opLinkDst
 		snapshotIfNew(st, dst)
 	case sysLink:
-		dst := resolveAbs(t, peekString(t.pid, uintptr(argAt(r, 1))))
+		dst := util.ResolveSymlinks(resolveAbs(t, peekString(t.pid, uintptr(argAt(r, 1)))), false)
 		if dst == "" {
 			return
 		}
@@ -774,7 +774,7 @@ func entrySyscall(st *state, t *tracee, r *regs) {
 		t.pendingOp = opLinkDst
 		snapshotIfNew(st, dst)
 	case sysChmod:
-		path := resolveAbs(t, peekString(t.pid, uintptr(argAt(r, 0))))
+		path := util.ResolveSymlinks(resolveAbs(t, peekString(t.pid, uintptr(argAt(r, 0)))), true)
 		if path == "" {
 			return
 		}
@@ -783,8 +783,12 @@ func entrySyscall(st *state, t *tracee, r *regs) {
 		snapshotIfNew(st, path)
 	case sysFchmodat, sysFchmodat2:
 		// fchmodat(dfd, path, mode) and fchmodat2(dfd, path, mode, flags).
-		// Treat identically — we only care about "which path got chmodded".
-		path := resolveAt(t, int64(argAt(r, 0)), peekString(t.pid, uintptr(argAt(r, 1))))
+		// fchmodat follows symlinks; fchmodat2 honors AT_SYMLINK_NOFOLLOW.
+		follow := true
+		if num == sysFchmodat2 && argAt(r, 3)&0x100 != 0 {
+			follow = false
+		}
+		path := util.ResolveSymlinks(resolveAt(t, int64(argAt(r, 0)), peekString(t.pid, uintptr(argAt(r, 1)))), follow)
 		if path == "" {
 			return
 		}
@@ -793,7 +797,50 @@ func entrySyscall(st *state, t *tracee, r *regs) {
 		snapshotIfNew(st, path)
 	case sysFchmod:
 		// int fchmod(int fd, mode_t mode) — resolve fd via /proc.
-		path := readFdPath(t.pid, int(argAt(r, 0)))
+		path := util.ResolveSymlinks(readFdPath(t.pid, int(argAt(r, 0))), true)
+		if path == "" {
+			return
+		}
+		t.pendingPath = path
+		t.pendingOp = opChmod
+		snapshotIfNew(st, path)
+	case sysChown, sysLchown:
+		follow := num == sysChown
+		path := util.ResolveSymlinks(resolveAbs(t, peekString(t.pid, uintptr(argAt(r, 0)))), follow)
+		if path == "" {
+			return
+		}
+		t.pendingPath = path
+		t.pendingOp = opChmod
+		snapshotIfNew(st, path)
+	case sysFchown:
+		path := util.ResolveSymlinks(readFdPath(t.pid, int(argAt(r, 0))), true)
+		if path == "" {
+			return
+		}
+		t.pendingPath = path
+		t.pendingOp = opChmod
+		snapshotIfNew(st, path)
+	case sysFchownat:
+		follow := argAt(r, 4)&0x100 == 0
+		path := util.ResolveSymlinks(resolveAt(t, int64(argAt(r, 0)), peekString(t.pid, uintptr(argAt(r, 1)))), follow)
+		if path == "" {
+			return
+		}
+		t.pendingPath = path
+		t.pendingOp = opChmod
+		snapshotIfNew(st, path)
+	case sysSetxattr, sysLsetxattr, sysRemxattr, sysLremxattr:
+		follow := num == sysSetxattr || num == sysRemxattr
+		path := util.ResolveSymlinks(resolveAbs(t, peekString(t.pid, uintptr(argAt(r, 0)))), follow)
+		if path == "" {
+			return
+		}
+		t.pendingPath = path
+		t.pendingOp = opChmod
+		snapshotIfNew(st, path)
+	case sysFsetxattr, sysFremxattr:
+		path := util.ResolveSymlinks(readFdPath(t.pid, int(argAt(r, 0))), true)
 		if path == "" {
 			return
 		}
@@ -801,7 +848,7 @@ func entrySyscall(st *state, t *tracee, r *regs) {
 		t.pendingOp = opChmod
 		snapshotIfNew(st, path)
 	case sysTruncate:
-		path := resolveAbs(t, peekString(t.pid, uintptr(argAt(r, 0))))
+		path := util.ResolveSymlinks(resolveAbs(t, peekString(t.pid, uintptr(argAt(r, 0)))), true)
 		if path == "" {
 			return
 		}
@@ -810,7 +857,7 @@ func entrySyscall(st *state, t *tracee, r *regs) {
 		snapshotIfNew(st, path)
 	case sysFtruncate:
 		// int ftruncate(int fd, off_t length) — fd → path via /proc.
-		path := readFdPath(t.pid, int(argAt(r, 0)))
+		path := util.ResolveSymlinks(readFdPath(t.pid, int(argAt(r, 0))), true)
 		if path == "" {
 			return
 		}
@@ -820,7 +867,7 @@ func entrySyscall(st *state, t *tracee, r *regs) {
 	case sysMknod:
 		// int mknod(const char *path, mode_t mode, dev_t dev).
 		// Creates a regular file, pipe, or device node.
-		path := resolveAbs(t, peekString(t.pid, uintptr(argAt(r, 0))))
+		path := util.ResolveSymlinks(resolveAbs(t, peekString(t.pid, uintptr(argAt(r, 0)))), false)
 		if path == "" {
 			return
 		}
@@ -828,7 +875,7 @@ func entrySyscall(st *state, t *tracee, r *regs) {
 		t.pendingOp = opCreate
 		snapshotIfNew(st, path)
 	case sysMknodat:
-		path := resolveAt(t, int64(argAt(r, 0)), peekString(t.pid, uintptr(argAt(r, 1))))
+		path := util.ResolveSymlinks(resolveAt(t, int64(argAt(r, 0)), peekString(t.pid, uintptr(argAt(r, 1)))), false)
 		if path == "" {
 			return
 		}
@@ -843,9 +890,10 @@ func entrySyscall(st *state, t *tracee, r *regs) {
 		rawPath := peekString(t.pid, uintptr(argAt(r, 1)))
 		var path string
 		if rawPath == "" {
-			path = readFdPath(t.pid, int(argAt(r, 0)))
+			path = util.ResolveSymlinks(readFdPath(t.pid, int(argAt(r, 0))), true)
 		} else {
-			path = resolveAt(t, int64(argAt(r, 0)), rawPath)
+			follow := argAt(r, 3)&0x100 == 0
+			path = util.ResolveSymlinks(resolveAt(t, int64(argAt(r, 0)), rawPath), follow)
 		}
 		if path == "" {
 			return
@@ -873,10 +921,62 @@ func exitSyscall(st *state, t *tracee, r *regs) {
 		if t.pendingPath2 != "" && t.pendingOp2 != "" {
 			record(st, t.pendingPath2, t.pendingOp2)
 		}
+		if t.pendingOp == opRenameSrc && t.pendingOp2 == opRenameDst &&
+			t.pendingPath != "" && t.pendingPath2 != "" {
+			// Renaming a directory created during the install (extract
+			// to a temp dir, then mv into place) would otherwise strand
+			// every tracked child under the now-deleted old path.
+			// Re-key created entries so uninstall sees the final tree.
+			if fi, err := os.Lstat(t.pendingPath2); err == nil && fi.IsDir() {
+				remapRenamedDir(st, t.pendingPath, t.pendingPath2)
+			}
+		}
 	}
 	t.pendingPath, t.pendingOp = "", ""
 	t.pendingPath2, t.pendingOp2 = "", ""
 	t.pendingSyscall = 0
+}
+
+// remapRenamedDir moves entries for install-created paths under src to the
+// corresponding paths under dst after a successful directory rename. Only
+// paths that did not exist before the install are moved: their pre-image
+// is "absent", so recording them at the final location is safe. Existing
+// paths at dst keep their own entry so pre-image backups stay attached to
+// the right path.
+func remapRenamedDir(st *state, src, dst string) {
+	src = filepath.Clean(src)
+	dst = filepath.Clean(dst)
+	if src == dst {
+		return
+	}
+	prefix := src + string(os.PathSeparator)
+	type move struct {
+		old, new string
+		t        *touched
+	}
+	var moves []move
+	for p, t := range st.byPath {
+		if p == src || t.preExists || t.firstOp == "" {
+			continue
+		}
+		if !strings.HasPrefix(p, prefix) {
+			continue
+		}
+		np := dst + strings.TrimPrefix(p, src)
+		if _, exists := st.byPath[np]; exists {
+			continue
+		}
+		moves = append(moves, move{p, np, t})
+	}
+	if srcT, ok := st.byPath[src]; ok && !srcT.preExists && srcT.firstOp != "" {
+		if dstT, exists := st.byPath[dst]; !exists || !dstT.preExists {
+			moves = append(moves, move{src, dst, srcT})
+		}
+	}
+	for _, m := range moves {
+		delete(st.byPath, m.old)
+		st.byPath[m.new] = m.t
+	}
 }
 
 // record is called at syscall exit for a successful syscall. By then the
@@ -1078,10 +1178,11 @@ func classifyOpen(flags uint64) op {
 func classify(t *touched, postExists bool) (manifest.FileOp, bool) {
 	switch t.firstOp {
 	case opCreateTrunc, opCreate, opMkdir, opLinkDst, opRenameDst:
-		// Truncating-open on an existing file is a Modify, not a Create;
-		// otherwise `echo x > ~/.zshrc` would be classified as CREATED
-		// and uninstall would delete the user's shell config.
-		if t.preExists && t.preSHA != "" {
+		// Opening an existing file with a creation-like op modifies it,
+		// not creates it. This must key on preExists, not a non-empty
+		// pre-image hash: empty files and symlinks have no content hash,
+		// and misclassifying them as CREATED makes uninstall delete them.
+		if t.preExists {
 			if !postExists {
 				return manifest.Deleted, true
 			}
@@ -1092,7 +1193,11 @@ func classify(t *touched, postExists bool) (manifest.FileOp, bool) {
 		}
 		return manifest.Deleted, false
 	case opCreateAppend:
-		if t.preExists && t.preSHA != "" && t.preSHA != sha256Empty {
+		// Same rule: if the path existed at all before the install, even
+		// as an empty file, it is MODIFIED. Treating an empty existing
+		// file as CREATED makes uninstall delete it instead of restoring
+		// the zero-byte pre-image (and its mode/owner/xattrs).
+		if t.preExists {
 			if !postExists {
 				return manifest.Deleted, true
 			}

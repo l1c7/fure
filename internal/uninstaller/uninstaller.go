@@ -522,9 +522,14 @@ func restoreMetadata(f manifest.File, errs *[]string) {
 	// Only chown if we have a usable non-zero uid/gid. 0,0 is ambiguous —
 	// could be "unset" or "really root" — and we almost always run as the
 	// owner anyway, so changing to 0 silently would be the wrong move.
-	if hasRealPreMode && (f.PreUID != 0 || f.PreGID != 0) && os.Geteuid() == 0 {
-		if err := os.Lchown(f.Path, f.PreUID, f.PreGID); err != nil {
-			*errs = append(*errs, fmt.Sprintf("restore owner %s: %v", f.Path, err))
+	// root can restore any owner; a non-root user can still restore the
+	// group of a file they own (e.g. undoing `chgrp`), so attempt Lchown
+	// when the recorded pre-image owner is the invoking user.
+	if hasRealPreMode && (f.PreUID != 0 || f.PreGID != 0) {
+		if os.Geteuid() == 0 || f.PreUID == os.Geteuid() {
+			if err := os.Lchown(f.Path, f.PreUID, f.PreGID); err != nil {
+				*errs = append(*errs, fmt.Sprintf("restore owner %s: %v", f.Path, err))
+			}
 		}
 	}
 	// Reconcile xattrs only when we actually have a baseline. Without

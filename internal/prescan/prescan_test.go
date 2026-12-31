@@ -58,6 +58,38 @@ func TestRunCapturesMetadata(t *testing.T) {
 	}
 }
 
+// TestRunFollowsSymlinkDotfile guards the symlinked-dotfile case: the
+// install writes through ~/.bashrc to its target, and the tracer resolves
+// the write to the target path. Prescan must seed the target's pre-image
+// (not just the link's metadata) or --restore-modified loses the backup.
+func TestRunFollowsSymlinkDotfile(t *testing.T) {
+	home := t.TempDir()
+	backup := t.TempDir()
+	realDir := filepath.Join(home, ".dotfiles")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(realDir, "bashrc")
+	if err := os.WriteFile(target, []byte("# original\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(home, ".bashrc")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := Run(home, backup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	te, ok := entries[target]
+	if !ok {
+		t.Fatalf("prescan did not capture symlink target %s", target)
+	}
+	if !te.Exists || te.SHA256 == "" || te.Backup == "" {
+		t.Errorf("target entry missing pre-image: %+v", te)
+	}
+}
+
 // TestRunRecordsMissing confirms a non-existent dotfile still gets an
 // entry with Exists=false. The tracker relies on these "we looked, and
 // nothing was there" signals to classify later-seen writes as CREATED

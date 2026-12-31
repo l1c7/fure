@@ -297,22 +297,38 @@ func Run(opts Options, backupDir string) (*Result, error) {
 
 	scanner := bufio.NewScanner(straceR)
 	scanner.Buffer(make([]byte, 1<<16), 1<<22)
+	renameSrc := map[int]string{}
 	for scanner.Scan() {
 		line := scanner.Text()
 		fmt.Fprintln(logW, line)
 		scratch = p.Feed(line, scratch[:0])
 		for _, ev := range scratch {
-			if paths.IsBlacklisted(ev.Path) {
+			evPath := trackerEventPath(ev)
+			if ev.Op == parser.OpRenameSrc {
+				renameSrc[ev.PID] = evPath
+			}
+			if paths.IsBlacklisted(evPath) {
+				if ev.Op == parser.OpRenameDst {
+					delete(renameSrc, ev.PID)
+				}
 				continue
 			}
-			t, ok := byPath[ev.Path]
+			t, ok := byPath[evPath]
 			if !ok {
 				t = &touched{}
-				byPath[ev.Path] = t
-				snapshot(ev.Path, t)
+				byPath[evPath] = t
+				snapshot(evPath, t)
 			}
 			if t.firstOp == "" {
 				t.firstOp = ev.Op
+			}
+			if ev.Op == parser.OpRenameDst {
+				if src, ok := renameSrc[ev.PID]; ok {
+					if fi, err := os.Lstat(evPath); err == nil && fi.IsDir() {
+						remapRenamedDir(byPath, src, evPath)
+					}
+					delete(renameSrc, ev.PID)
+				}
 			}
 		}
 	}
@@ -413,31 +429,24 @@ func Run(opts Options, backupDir string) (*Result, error) {
 // seen for a path. Returns keep=false when the touch should not be tracked
 // (e.g. a pre-existing directory we merely wrote into).
 //
-// Rules:
-//
-//	First op is a creation-like op (truncating open, mkdir, link/symlink,
-//	rename-dst, creat): the install owns this path. CREATED if it exists at
-//	the end, DELETED if the install later removed it.
-//
-//	First op is create-or-append (openat O_CREAT without O_TRUNC): depends
-//	on whether the file existed with content before — approximated by the
-//	pre-image hash being non-empty. If it looked empty at snapshot time we
-//	treat it as CREATED (safe: an empty file is cheap to recreate from a
-//	backup if wrong).
-//
-//	First op is a modify-only op (write, truncate, chmod): MODIFIED, so
-//	long as something actually changed.
-//
-//	First op is unlink / rename-src on a path we saw existing: DELETED.
+// Note: this is the strace fallback. Events arrive after the syscall has
+// returned, so the pre-image snapshot is racy (documented in README).
+// Creation-like ops therefore keep requiring a non-empty pre-image hash to
+// call an existing path MODIFIED; a snapshot taken after a fresh open sees
+// the new file as empty, and treating every empty pre-image as pre-existing
+// would classify every created file as MODIFIED. Genuine writes through a
+// symlink are resolved to the target path before reaching classify, so the
+// target's real pre-image is what gets consulted.
 func classify(t *touched, postExists bool) (manifest.FileOp, bool) {
 	// Transient files (created and removed during install) -> skip.
 	switch t.firstOp {
-	case parser.OpCreateTrunc, parser.OpCreate, parser.OpMkdir,
-		parser.OpLinkDst, parser.OpRenameDst:
-		// If the path existed before the install (e.g. `echo x > ~/.zshrc`
-		// truncates an existing file), we didn't create it — we modified
-		// it. Record pre-image so uninstall --restore-modified works.
-		if t.preExists && t.preSHA != "" {
+	case parser.OpCreateTrunc, parser.OpCreate, parser.OpCreateAppend:
+		// If the path existed when we snapshotted, call it modified —
+		// including a pre-existing empty file or symlink target, whose
+		// pre-image hash may be sha256Empty or absent. Excluding those
+		// made uninstall delete an existing zero-byte dotfile (or
+		// misclassify a symlink write) instead of restoring it.
+		if t.preExists {
 			if !postExists {
 				return manifest.Deleted, true
 			}
@@ -446,10 +455,14 @@ func classify(t *touched, postExists bool) (manifest.FileOp, bool) {
 		if postExists {
 			return manifest.Created, true
 		}
-		return manifest.Deleted, false // transient; don't record
-	case parser.OpCreateAppend:
-		// If the file had real content when we snapshotted, call it modified.
-		if t.preExists && t.preSHA != "" && t.preSHA != sha256Empty {
+		return manifest.Deleted, false
+	case parser.OpMkdir, parser.OpLinkDst, parser.OpRenameDst:
+		// These are snapshot AFTER the syscall in the strace fallback, so
+		// a freshly created directory/link already exists at snapshot
+		// time but has no content hash. Require a non-empty preSHA to
+		// call it MODIFIED; otherwise a brand-new mkdir would look like
+		// a modification of something that was always there.
+		if t.preExists && t.preSHA != "" {
 			if !postExists {
 				return manifest.Deleted, true
 			}
@@ -477,9 +490,81 @@ func classify(t *touched, postExists bool) (manifest.FileOp, bool) {
 	return "", false
 }
 
-// sha256 of empty bytes: files that look empty at snapshot time should not be
-// treated as "had meaningful content before the install."
-const sha256Empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+// trackerEventPath resolves symlinks in a strace event path before lookup.
+// Paths that open/truncate/metadata syscalls follow to a target are resolved
+// fully; unlink/rename/mkdir/symlink-style events keep the final component
+// (the link itself) while still resolving symlinked parent directories.
+func trackerEventPath(ev parser.Event) string {
+	switch ev.Op {
+	case parser.OpCreateTrunc, parser.OpCreateAppend, parser.OpCreate, parser.OpWrite, parser.OpTrunc, parser.OpChmod:
+		return util.ResolveSymlinks(ev.Path, true)
+	default:
+		return util.ResolveSymlinks(ev.Path, false)
+	}
+}
+
+// remapRenamedDir mirrors ptracer.remapRenamedDir for the strace fallback:
+// move install-created paths under src to dst after a directory rename.
+//
+// The strace fallback snapshots AFTER each syscall, so a newly created file
+// or directory already exists at snapshot time and gets preExists=true.
+// However, a successful mkdir event proves the source directory did not
+// exist before (mkdir fails with EEXIST otherwise), so everything under it
+// was necessarily created during this install. Those entries are reset to
+// "did not exist" and moved to dst, including the root entry.
+func remapRenamedDir(byPath map[string]*touched, src, dst string) {
+	src = filepath.Clean(src)
+	dst = filepath.Clean(dst)
+	if src == dst {
+		return
+	}
+	prefix := src + string(os.PathSeparator)
+	srcT, ok := byPath[src]
+	dirCreated := ok && srcT.firstOp == parser.OpMkdir
+	type move struct {
+		old, new string
+		t        *touched
+	}
+	var moves []move
+	for p, t := range byPath {
+		if p == src || t.firstOp == "" {
+			continue
+		}
+		if dirCreated {
+			// Directory was freshly created by mkdir; its children cannot
+			// predate the install despite post-syscall snapshots.
+		} else if t.preExists {
+			continue
+		}
+		if !strings.HasPrefix(p, prefix) {
+			continue
+		}
+		np := dst + strings.TrimPrefix(p, src)
+		if _, exists := byPath[np]; exists {
+			continue
+		}
+		if dirCreated {
+			t.preExists = false
+			t.preSHA = ""
+			t.preStat = nil
+			t.backup = ""
+		}
+		moves = append(moves, move{p, np, t})
+	}
+	if srcT != nil && srcT.firstOp != "" && (dirCreated || !srcT.preExists) {
+		if dirCreated {
+			srcT.preExists = false
+			srcT.preSHA = ""
+			srcT.preStat = nil
+			srcT.backup = ""
+		}
+		moves = append(moves, move{src, dst, srcT})
+	}
+	for _, m := range moves {
+		delete(byPath, m.old)
+		byPath[m.new] = m.t
+	}
+}
 
 // maxBackupBytes returns the pre-image copy limit in bytes. Defaults to
 // 1 GiB; override via FURE_MAX_BACKUP_MB. 0 means "no limit". Raised

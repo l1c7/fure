@@ -286,11 +286,14 @@ and again at uninstall:
   they appear in the file — user edits added above or below survive.
   Falls back to whole-file restore when the appended block isn't found
   verbatim (user reformatted it).
-- **Full metadata revert.** For every Modified file fure now captures
-  mode, uid, gid, and extended attributes (xattrs) at install time —
-  not just chmod. `uninstall --restore-modified` reverses all of them.
-  Running as root is required to chown; non-root uninstall silently
-  skips the owner change (the mode/xattr restore still happens).
+- **Full metadata revert.** For every Modified file fure captures
+  mode, uid, gid, and extended attributes (xattrs) at install time, and
+  metadata-only changes through `chmod`, `chown`/`chgrp`, and
+  `setxattr`/`removexattr` produce a Modified entry even when the file's
+  contents don't change. `uninstall --restore-modified` reverses all of
+  them. Restoring another user's ownership requires root; a non-root
+  owner can still restore their own group. `chattr` flags are ioctl-based
+  and not tracked (see Known limitations).
 - **Reflink pre-image backups.** On copy-on-write filesystems (btrfs,
   xfs with `reflink=1`, bcachefs) fure uses `FICLONE` to snapshot the
   pre-image at zero data cost. Falls back to a byte copy on non-CoW
@@ -425,6 +428,11 @@ sudo fure uninstall foo
 - **io_uring is invisible to ptrace.** Modern git (used by some
   installers' clone steps) uses io_uring; fure warns at install
   time, and in that case the file list is a lower bound.
+- **ioctl-based metadata changes are not traced.** `chattr`/immutable
+  flags (and other filesystem-specific ioctls) don't go through the
+  file syscalls fure intercepts, so they produce no Modified entry and
+  are not reverted. `chmod`, `chown`/`chgrp`, and xattr/ACL changes are
+  traced.
 
 ## Branches
 

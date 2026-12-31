@@ -18,6 +18,8 @@ const (
 	sysChmod     = 90
 	sysFchmod    = 91
 	sysChown     = 92
+	sysFchown    = 93
+	sysLchown    = 94
 	sysTruncate  = 76
 	sysFtruncate = 77
 	sysMknod     = 133
@@ -34,6 +36,13 @@ const (
 	sysSymlinkat = 266
 	sysFchmodat  = 268
 	sysFchmodat2 = 452
+	sysFchownat  = 260
+	sysSetxattr  = 188
+	sysLsetxattr = 189
+	sysFsetxattr = 190
+	sysRemxattr  = 197
+	sysLremxattr = 198
+	sysFremxattr = 199
 	sysRenameat2 = 316
 	sysExecve    = 59
 	sysExecveat  = 322
