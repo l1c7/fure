@@ -27,7 +27,7 @@ import (
 // so users see "0.6.0 (abc1234)" and know the dev build is based
 // on 0.6.0 plus extra commits.
 var (
-	defaultDevVersion = "0.6.0"
+	defaultDevVersion = "0.6.1"
 	version           = ""
 )
 
