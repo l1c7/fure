@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -51,16 +52,17 @@ type Options struct {
 }
 
 type PrescanEntry struct {
-	Exists   bool
-	SHA256   string
-	Mode     string
-	ModeBits os.FileMode
-	IsDir    bool
-	IsLink   bool
-	UID      int
-	GID      int
-	Xattrs   map[string]string
-	Backup   string
+	Exists           bool
+	SHA256           string
+	Mode             string
+	ModeBits         os.FileMode
+	IsDir            bool
+	IsLink           bool
+	UID              int
+	GID              int
+	Xattrs           map[string]string
+	Backup           string
+	BackupUnreliable bool
 }
 
 type Result struct {
@@ -112,9 +114,10 @@ type touched struct {
 	// same path from re-snapshotting *after* an earlier syscall created
 	// it — which would wrongly flip preExists to true and let the
 	// classifier call a brand-new file "Modified".
-	snapshotDone bool
-	prescanned   bool
-	firstOp      op
+	snapshotDone     bool
+	prescanned       bool
+	backupUnreliable bool
+	firstOp          op
 }
 
 type tracee struct {
@@ -198,6 +201,7 @@ func Run(opts Options, backupDir string) (*Result, error) {
 			t.preExists = true
 			t.preSHA = pe.SHA256
 			t.backup = pe.Backup
+			t.backupUnreliable = pe.BackupUnreliable
 			t.preStat = &util.StatInfo{
 				Mode:   pe.ModeBits,
 				IsDir:  pe.IsDir,
@@ -235,7 +239,7 @@ func Run(opts Options, backupDir string) (*Result, error) {
 	// systemd units and nohup) detach — the pgid kill would miss them
 	// and the trace loop would sit in Wait4 forever. So we SIGKILL
 	// the pgid AND every individual tracee we know about.
-	var timedOut, interrupted bool
+	var timedOut, interrupted atomic.Bool
 	pgid := rootPID
 	killAll := func() {
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
@@ -251,7 +255,7 @@ func Run(opts Options, backupDir string) (*Result, error) {
 	}
 	if opts.Timeout > 0 {
 		timer := time.AfterFunc(opts.Timeout, func() {
-			timedOut = true
+			timedOut.Store(true)
 			killAll()
 		})
 		defer timer.Stop()
@@ -262,7 +266,7 @@ func Run(opts Options, backupDir string) (*Result, error) {
 		go func() {
 			select {
 			case <-opts.Ctx.Done():
-				interrupted = true
+				interrupted.Store(true)
 				killAll()
 			case <-done:
 			}
@@ -289,9 +293,9 @@ func Run(opts Options, backupDir string) (*Result, error) {
 		TrackingIncomplete: errors.Is(exitErr, errRootLiveTracees),
 	}
 	switch {
-	case timedOut:
+	case timedOut.Load():
 		result.ExitErr = fmt.Errorf("install timed out after %s", opts.Timeout)
-	case interrupted:
+	case interrupted.Load():
 		result.ExitErr = errors.New("install interrupted")
 	case exitErr != nil && !errors.Is(exitErr, errAllDone) && !errors.Is(exitErr, errRootLiveTracees):
 		result.ExitErr = exitErr
@@ -358,13 +362,22 @@ func Run(opts Options, backupDir string) (*Result, error) {
 					f.PreXattrs = t.preStat.Xattrs
 				}
 			}
-			f.Backup = t.backup
+			contentUnchanged := f.PreSHA256 != "" && f.PreSHA256 == f.PostSHA256
+			if t.backupUnreliable && !contentUnchanged {
+				// Pre-existing content changed but no usable pre-image
+				// copy exists (oversized or unreadable); refuse to let
+				// uninstall do a metadata-only restore silently.
+				f.Backup = ""
+				f.BackupUnreliable = true
+			} else {
+				f.Backup = t.backup
+			}
 			// With syscall-entry snapshotting the race is gone; we still
 			// guard against the case where content ended up identical. But
 			// chmod-only changes don't touch content, so skip the "no net
 			// change" filter when the first op was chmod.
 			if t.firstOp != opChmod &&
-				f.PreSHA256 != "" && f.PreSHA256 == f.PostSHA256 && !t.prescanned {
+				contentUnchanged && !t.prescanned {
 				continue
 			}
 		case manifest.Deleted:
@@ -1025,6 +1038,7 @@ func snapshotIfNew(st *state, path string) {
 		t.preSHA = h
 	}
 	if st.maxBackup > 0 && st2.Size > st.maxBackup {
+		t.backupUnreliable = true
 		return
 	}
 	name := uniqueBackupName(path, st.usedBackups)

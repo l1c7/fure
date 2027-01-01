@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -38,16 +39,17 @@ func runPtrace(opts Options, backupDir string) (*Result, error) {
 	ppre := make(map[string]*ptracer.PrescanEntry, len(opts.Prescan))
 	for k, v := range opts.Prescan {
 		ppre[k] = &ptracer.PrescanEntry{
-			Exists:   v.Exists,
-			SHA256:   v.SHA256,
-			Mode:     v.Mode,
-			ModeBits: v.ModeBits,
-			IsDir:    v.IsDir,
-			IsLink:   v.IsLink,
-			UID:      v.UID,
-			GID:      v.GID,
-			Xattrs:   v.Xattrs,
-			Backup:   v.Backup,
+			Exists:           v.Exists,
+			SHA256:           v.SHA256,
+			Mode:             v.Mode,
+			ModeBits:         v.ModeBits,
+			IsDir:            v.IsDir,
+			IsLink:           v.IsLink,
+			UID:              v.UID,
+			GID:              v.GID,
+			Xattrs:           v.Xattrs,
+			Backup:           v.Backup,
+			BackupUnreliable: v.BackupUnreliable,
 		}
 	}
 	res, err := ptracer.Run(ptracer.Options{
@@ -94,6 +96,19 @@ type touched struct {
 	// function short-circuits and the backup is trusted (no race).
 	prescanned bool
 
+	// btimeKnown records that FileBirthTime succeeded for this path.
+	// createdDuringInstall is set when the file's birth time is after the
+	// install started. The strace fallback only sees events after the
+	// syscall returned, so a freshly created file already looks like an
+	// existing empty file in the post-syscall snapshot; btime is what
+	// lets classify() tell the two apart.
+	btimeKnown           bool
+	createdDuringInstall bool
+
+	// backupUnreliable is set when a pre-existing regular file had no
+	// usable backup copy (oversized pre-image, copy failure, ...).
+	backupUnreliable bool
+
 	firstOp parser.Op // the first event we saw for this path; drives classification
 }
 
@@ -128,16 +143,17 @@ type Options struct {
 // so package tracker doesn't import prescan (would be a cycle; prescan
 // imports tracker for CopyFile).
 type PrescanEntry struct {
-	Exists   bool
-	SHA256   string
-	Mode     string
-	ModeBits os.FileMode
-	IsDir    bool
-	IsLink   bool
-	UID      int
-	GID      int
-	Xattrs   map[string]string
-	Backup   string
+	Exists           bool
+	SHA256           string
+	Mode             string
+	ModeBits         os.FileMode
+	IsDir            bool
+	IsLink           bool
+	UID              int
+	GID              int
+	Xattrs           map[string]string
+	Backup           string
+	BackupUnreliable bool
 }
 
 type Result struct {
@@ -206,6 +222,10 @@ func Run(opts Options, backupDir string) (*Result, error) {
 		initialCWD, _ = os.Getwd()
 	}
 
+	// Record the install start time before spawning strace. File birth
+	// times after this instant belong to files created by the install;
+	// used by classify() to compensate for post-syscall snapshots.
+	installStart := time.Now()
 	if err := cmd.Start(); err != nil {
 		straceR.Close()
 		straceW.Close()
@@ -214,12 +234,11 @@ func Run(opts Options, backupDir string) (*Result, error) {
 	straceW.Close()
 
 	var timeoutTimer *time.Timer
-	timedOut := false
-	interrupted := false
+	var timedOut, interrupted atomic.Bool
 	pgid := cmd.Process.Pid
 	if opts.Timeout > 0 {
 		timeoutTimer = time.AfterFunc(opts.Timeout, func() {
-			timedOut = true
+			timedOut.Store(true)
 			_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		})
 		defer timeoutTimer.Stop()
@@ -230,7 +249,7 @@ func Run(opts Options, backupDir string) (*Result, error) {
 		go func() {
 			select {
 			case <-opts.Ctx.Done():
-				interrupted = true
+				interrupted.Store(true)
 				_ = syscall.Kill(-pgid, syscall.SIGKILL)
 			case <-done:
 			}
@@ -259,6 +278,19 @@ func Run(opts Options, backupDir string) (*Result, error) {
 			t.preExists = true
 			t.preSHA = pe.SHA256
 			t.backup = pe.Backup
+			t.backupUnreliable = pe.BackupUnreliable
+			// Synthesize preStat so the manifest gets PreMode/PreUID/
+			// PreGID/PreXattrs for prescanned dotfiles too (matches
+			// ptracer.Run). Without this, --restore-modified under the
+			// strace fallback restored bytes but lost metadata.
+			t.preStat = &util.StatInfo{
+				Mode:   pe.ModeBits,
+				IsDir:  pe.IsDir,
+				IsLink: pe.IsLink,
+				UID:    pe.UID,
+				GID:    pe.GID,
+				Xattrs: pe.Xattrs,
+			}
 		}
 		byPath[path] = t
 	}
@@ -275,6 +307,15 @@ func Run(opts Options, backupDir string) (*Result, error) {
 		}
 		t.preExists = true
 		t.preStat = st
+		// The event was reported after the syscall ran, so a file created
+		// by this syscall already exists in the snapshot. Compare btime
+		// with installStart to distinguish it from an existing file.
+		if bt, ok := util.FileBirthTime(path); ok {
+			t.btimeKnown = true
+			if !bt.Before(installStart) {
+				t.createdDuringInstall = true
+			}
+		}
 		if st.IsDir || st.IsLink {
 			return
 		}
@@ -286,6 +327,7 @@ func Run(opts Options, backupDir string) (*Result, error) {
 		// hash, and the entry will be marked backup_unreliable so the
 		// uninstaller refuses to restore from a backup we don't have.
 		if maxBackupBytes > 0 && st.Size > maxBackupBytes {
+			t.backupUnreliable = true
 			return
 		}
 		name := uniqueBackupName(path, usedBackupNames)
@@ -340,9 +382,9 @@ func Run(opts Options, backupDir string) (*Result, error) {
 		return nil, fmt.Errorf("read strace output: %w", scanErr)
 	}
 	switch {
-	case timedOut:
+	case timedOut.Load():
 		waitErr = fmt.Errorf("install timed out after %s", opts.Timeout)
-	case interrupted:
+	case interrupted.Load():
 		waitErr = errors.New("install interrupted")
 	}
 	if waitErr != nil {
@@ -402,11 +444,20 @@ func Run(opts Options, backupDir string) (*Result, error) {
 					f.PreXattrs = t.preStat.Xattrs
 				}
 			}
-			if f.PreSHA256 != "" && f.PreSHA256 == f.PostSHA256 && !t.prescanned {
+			contentUnchanged := f.PreSHA256 != "" && f.PreSHA256 == f.PostSHA256
+			if contentUnchanged && !t.prescanned {
 				// The in-flight snapshot copy raced with the install and
 				// captured the post-write content. Prescan-backed entries
 				// don't hit this branch — their pre-image was taken before
 				// the install started.
+				f.BackupUnreliable = true
+				if t.backup != "" {
+					os.Remove(filepath.Join(backupDir, t.backup))
+				}
+			} else if t.backupUnreliable && !contentUnchanged {
+				// Pre-existing content changed but we have no usable
+				// pre-image copy (oversized or unreadable). Refuse to
+				// pretend a metadata-only restore is sufficient.
 				f.BackupUnreliable = true
 				if t.backup != "" {
 					os.Remove(filepath.Join(backupDir, t.backup))
@@ -441,6 +492,17 @@ func classify(t *touched, postExists bool) (manifest.FileOp, bool) {
 	// Transient files (created and removed during install) -> skip.
 	switch t.firstOp {
 	case parser.OpCreateTrunc, parser.OpCreate, parser.OpCreateAppend:
+		// btime distinguishes a freshly created file (which already
+		// exists in the post-syscall snapshot) from a pre-existing file
+		// opened for append/truncate. Without btime we conservatively
+		// treat an existing snapshot as pre-existing (a new file may be
+		// left behind, but an existing file is never deleted).
+		if t.createdDuringInstall {
+			if postExists {
+				return manifest.Created, true
+			}
+			return manifest.Deleted, false
+		}
 		// If the path existed when we snapshotted, call it modified —
 		// including a pre-existing empty file or symlink target, whose
 		// pre-image hash may be sha256Empty or absent. Excluding those
@@ -459,9 +521,25 @@ func classify(t *touched, postExists bool) (manifest.FileOp, bool) {
 	case parser.OpMkdir, parser.OpLinkDst, parser.OpRenameDst:
 		// These are snapshot AFTER the syscall in the strace fallback, so
 		// a freshly created directory/link already exists at snapshot
-		// time but has no content hash. Require a non-empty preSHA to
-		// call it MODIFIED; otherwise a brand-new mkdir would look like
-		// a modification of something that was always there.
+		// time and has no content hash. Use btime when available to spot
+		// it; otherwise fall back to requiring a non-empty preSHA.
+		if t.createdDuringInstall {
+			if postExists {
+				return manifest.Created, true
+			}
+			return manifest.Deleted, false
+		}
+		if t.preExists && t.btimeKnown {
+			// The path truly predates the install. A failed mkdir on an
+			// existing directory is a no-op, not a change.
+			if t.firstOp == parser.OpMkdir {
+				return "", false
+			}
+			if !postExists {
+				return manifest.Deleted, true
+			}
+			return manifest.Modified, true
+		}
 		if t.preExists && t.preSHA != "" {
 			if !postExists {
 				return manifest.Deleted, true

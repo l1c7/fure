@@ -179,6 +179,11 @@ func Uninstall(opts Options) (*Report, error) {
 				rep.SkippedModified = append(rep.SkippedModified, f.Path)
 				continue
 			}
+			if f.BackupUnreliable {
+				rep.Errors = append(rep.Errors, fmt.Sprintf("restore %s: backup is unreliable or unavailable (pre-image lost, oversized, or unreadable)", f.Path))
+				rep.SkippedModified = append(rep.SkippedModified, f.Path)
+				continue
+			}
 			// Line-level revert path first: it works whether or not we
 			// have a whole-file backup. This matters both for normal
 			// installs (to preserve user edits above/below our block)
@@ -215,11 +220,6 @@ func Uninstall(opts Options) (*Report, error) {
 				}
 				restoreMetadata(f, &rep.Errors)
 				rep.Restored = append(rep.Restored, f.Path)
-				continue
-			}
-			if f.BackupUnreliable {
-				rep.Errors = append(rep.Errors, fmt.Sprintf("restore %s: backup is unreliable (tracer race; pre-image lost)", f.Path))
-				rep.SkippedModified = append(rep.SkippedModified, f.Path)
 				continue
 			}
 			if f.Backup == "" {

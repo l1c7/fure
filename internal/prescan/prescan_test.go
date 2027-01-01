@@ -114,3 +114,62 @@ func TestRunRecordsMissing(t *testing.T) {
 		t.Errorf("Backup should be empty for a missing file: %q", e.Backup)
 	}
 }
+
+// TestRunRespectsBackupSizeCap guards the pre-image copy cap for both
+// regular dotfiles and symlinked dotfile targets. The hash must still be
+// recorded (for drift detection), but no oversized copy may be made, and
+// the entry must be flagged so uninstall won't silently treat a
+// metadata-only restore as a content restore.
+func TestRunRespectsBackupSizeCap(t *testing.T) {
+	t.Setenv("FURE_MAX_BACKUP_MB", "1")
+	home := t.TempDir()
+	backup := t.TempDir()
+
+	big := make([]byte, 1024*1024+1024)
+	if err := os.WriteFile(filepath.Join(home, ".bashrc"), big, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := Run(home, backup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := entries[filepath.Join(home, ".bashrc")]
+	if e == nil || !e.Exists {
+		t.Fatalf("missing .bashrc entry: %+v", e)
+	}
+	if e.SHA256 == "" {
+		t.Error("SHA256 should still be computed when the backup copy is capped")
+	}
+	if e.Backup != "" {
+		t.Errorf("oversized pre-image was copied: Backup = %q", e.Backup)
+	}
+	if !e.BackupUnreliable {
+		t.Error("oversized pre-image should set BackupUnreliable")
+	}
+
+	// Symlink target outside the scanned dotfile set.
+	target := filepath.Join(home, "bigfile")
+	if err := os.WriteFile(target, big, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("bigfile", filepath.Join(home, ".zshrc")); err != nil {
+		t.Fatal(err)
+	}
+	entries, err = Run(home, backup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	te := entries[target]
+	if te == nil || !te.Exists {
+		t.Fatalf("missing symlink target entry: %+v", te)
+	}
+	if te.SHA256 == "" {
+		t.Error("symlink target SHA256 should still be computed")
+	}
+	if te.Backup != "" {
+		t.Errorf("oversized symlink target was copied: Backup = %q", te.Backup)
+	}
+	if !te.BackupUnreliable {
+		t.Error("oversized symlink target should set BackupUnreliable")
+	}
+}

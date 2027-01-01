@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/l1c7/fure/internal/tracker"
@@ -38,6 +39,11 @@ type Entry struct {
 	// where the pre-image bytes live. Empty if the file didn't exist or
 	// was a directory / link / unreadable.
 	Backup string
+	// BackupUnreliable is set when a regular pre-existing file exists but
+	// its pre-image copy was skipped (over the size cap) or failed. The
+	// manifest propagates this so uninstall won't silently do a
+	// metadata-only restore for changed content.
+	BackupUnreliable bool
 }
 
 // defaultPaths lists the dotfiles pre-scanned by Run. Relative to $HOME.
@@ -80,6 +86,7 @@ func Run(home, backupDir string) (map[string]*Entry, error) {
 
 	out := make(map[string]*Entry, len(defaultPaths))
 	used := map[string]int{}
+	maxBackup := maxBackupBytes()
 
 	for _, rel := range defaultPaths {
 		abs := filepath.Join(home, rel)
@@ -100,7 +107,7 @@ func Run(home, backupDir string) (map[string]*Entry, error) {
 		e.Xattrs = st.Xattrs
 
 		if !st.IsDir && !st.IsLink {
-			captureRegular(e, abs, backupDir, used)
+			captureRegular(e, abs, backupDir, used, maxBackup)
 		} else if st.IsLink {
 			// Writes through a symlinked dotfile land on the link target,
 			// and the tracer now resolves to that target path. Seed a
@@ -121,7 +128,7 @@ func Run(home, backupDir string) (map[string]*Entry, error) {
 						te.GID = tst.GID
 						te.Xattrs = tst.Xattrs
 						if !tst.IsDir && !tst.IsLink {
-							captureRegular(te, target, backupDir, used)
+							captureRegular(te, target, backupDir, used, maxBackup)
 						}
 					}
 					out[target] = te
@@ -133,15 +140,42 @@ func Run(home, backupDir string) (map[string]*Entry, error) {
 	return out, nil
 }
 
-func captureRegular(e *Entry, path, backupDir string, used map[string]int) {
+func captureRegular(e *Entry, path, backupDir string, used map[string]int, maxBackup int64) {
 	if h, _ := util.SHA256File(path); h != "" {
 		e.SHA256 = h
+	}
+	// Bound pre-image copies the same way the in-flight snapshotters do.
+	// Always hash first so drift detection still works; if the copy is
+	// skipped, flag the entry so uninstall won't pretend a metadata-only
+	// restore recovered changed content.
+	if maxBackup > 0 {
+		if info, err := os.Stat(path); err != nil {
+			e.BackupUnreliable = true
+			return
+		} else if info.Size() > maxBackup {
+			e.BackupUnreliable = true
+			return
+		}
 	}
 	name := uniqueBackupName(path, used)
 	dst := filepath.Join(backupDir, name)
 	if err := tracker.CopyFile(path, dst); err == nil {
 		e.Backup = name
+	} else {
+		e.BackupUnreliable = true
 	}
+}
+
+// maxBackupBytes mirrors tracker.maxBackupBytes (kept local to avoid an
+// import cycle). Defaults to 1 GiB; FURE_MAX_BACKUP_MB overrides, 0 means
+// unlimited.
+func maxBackupBytes() int64 {
+	if v := os.Getenv("FURE_MAX_BACKUP_MB"); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+			return n * 1024 * 1024
+		}
+	}
+	return 1024 * 1024 * 1024
 }
 
 // uniqueBackupName produces a filename for one path inside backupDir.

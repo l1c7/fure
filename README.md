@@ -362,12 +362,17 @@ Two tracers, picked at runtime:
   syscall body, there is no race.
 - **strace fallback**. Set `FURE_USE_STRACE=1` to drop back to a
   strace-based pipeline. Useful for bisection if the ptrace tracer
-  misbehaves.
+  misbehaves. It sees syscalls only after they return, so it relies on
+  file birth time (`statx`) to tell freshly created files from
+  pre-existing ones; see Known limitations.
 
 Before the install starts, a **prescan** pass hashes and copies a short
 list of common dotfiles (`~/.bashrc`, `~/.zshrc`, `~/.gitconfig`, fish /
 nushell configs, etc.), giving the tracker a trusted pre-image for the
-files installers most often modify.
+files installers most often modify. Pre-image copies (including prescan
+and symlink targets) honor `FURE_MAX_BACKUP_MB`; oversized files are
+still hashed but not copied, and uninstall refuses to claim a content
+restore for them.
 
 ## Scripts that need root
 
@@ -425,6 +430,14 @@ sudo fure uninstall foo
   if its cmdline references an owned path. The `FURE_USE_STRACE=1`
   fallback does not have this script-exit handling and still waits for
   traced descendants.
+- **Strace fallback is best-effort.** `FURE_USE_STRACE=1` snapshots
+  after each syscall returns, so the pre-image for a truncate or
+  overwrite can race with the install's write. New-file classification
+  relies on `statx` birth time: on a filesystem or kernel without btime
+  support, a newly created file may be classified as MODIFIED rather
+  than CREATED (conservative — an existing file is not deleted, but the
+  new file may be left behind). Prescan dotfiles still get race-free
+  pre-images. Use the default ptrace tracer for accurate tracking.
 - **io_uring is invisible to ptrace.** Modern git (used by some
   installers' clone steps) uses io_uring; fure warns at install
   time, and in that case the file list is a lower bound.

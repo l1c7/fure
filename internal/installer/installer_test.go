@@ -804,3 +804,89 @@ func TestInstallTracksMetadataOnlyChgrp(t *testing.T) {
 		t.Errorf("gid after --restore-modified = %d, want %d", sys.Gid, egid)
 	}
 }
+
+// TestInstallTracksXattrChanges exercises the setxattr/removexattr
+// metadata handlers end-to-end: adding one xattr and removing another on a
+// pre-existing file must yield a MODIFIED entry carrying the full pre-image
+// xattr set, and --restore-modified must put the original xattrs back.
+func TestInstallTracksXattrChanges(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available")
+	}
+	t.Setenv("FURE_USE_STRACE", "")
+	root := setupSandbox(t)
+	prefix := filepath.Join(root, "prefix")
+	if err := os.MkdirAll(prefix, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FR_PREFIX", prefix)
+	target := filepath.Join(prefix, "meta-xattr")
+	if err := os.WriteFile(target, []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Setxattr(target, "user.initial", []byte("keep"), 0); err != nil {
+		t.Skipf("filesystem does not support user xattrs: %v", err)
+	}
+	defer func() { _ = syscall.Removexattr(target, "user.initial") }()
+
+	script := filepath.Join(root, "install.sh")
+	body := `#!/bin/bash
+set -e
+python3 - "$FR_PREFIX/meta-xattr" <<'PY'
+import os, sys
+p = sys.argv[1]
+os.setxattr(p, "user.added", b"yes")
+os.removexattr(p, "user.initial")
+PY
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	if err := Install(Options{
+		Name: "xattrs", File: script, Yes: true, Shell: "bash",
+		Stdout: &out, Stderr: &errBuf, Stdin: strings.NewReader(""),
+	}); err != nil {
+		t.Fatalf("install: %v\nstdout: %s\nstderr: %s", err, out.String(), errBuf.String())
+	}
+	m, err := manifest.Load("xattrs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entry *manifest.File
+	for i := range m.Files {
+		if m.Files[i].Path == target {
+			entry = &m.Files[i]
+			break
+		}
+	}
+	if entry == nil {
+		t.Fatalf("xattr-only change produced no manifest entry; files=%+v", m.Files)
+	}
+	if entry.Op != manifest.Modified {
+		t.Errorf("xattr entry Op = %q, want MODIFIED", entry.Op)
+	}
+	if _, ok := entry.PreXattrs["user.initial"]; !ok {
+		t.Errorf("PreXattrs missing user.initial: %v", entry.PreXattrs)
+	}
+	if _, ok := entry.PreXattrs["user.added"]; ok {
+		t.Errorf("PreXattrs should not contain post-install user.added: %v", entry.PreXattrs)
+	}
+
+	if _, err := uninstaller.Uninstall(uninstaller.Options{
+		Name: "xattrs", RestoreModified: true, Stdout: &out, Stderr: &errBuf,
+	}); err != nil {
+		t.Fatalf("uninstall --restore-modified: %v\nstderr: %s", err, errBuf.String())
+	}
+	buf := make([]byte, 16)
+	n, err := syscall.Getxattr(target, "user.initial", buf)
+	if err != nil || string(buf[:n]) != "keep" {
+		t.Errorf("user.initial after restore = %q, err %v; want keep", buf[:n], err)
+	}
+	if _, err := syscall.Getxattr(target, "user.added", buf); err == nil {
+		t.Error("user.added should have been removed by restore")
+	}
+}

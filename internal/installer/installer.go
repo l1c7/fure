@@ -340,16 +340,17 @@ func Install(opts Options) error {
 		// xattr on top. Regression test:
 		// TestRestoreDotfilePreservesMode.
 		trackerPrescan[p] = &tracker.PrescanEntry{
-			Exists:   e.Exists,
-			SHA256:   e.SHA256,
-			Mode:     e.Mode,
-			ModeBits: e.ModeBits,
-			IsDir:    e.IsDir,
-			IsLink:   e.IsLink,
-			UID:      e.UID,
-			GID:      e.GID,
-			Xattrs:   e.Xattrs,
-			Backup:   e.Backup,
+			Exists:           e.Exists,
+			SHA256:           e.SHA256,
+			Mode:             e.Mode,
+			ModeBits:         e.ModeBits,
+			IsDir:            e.IsDir,
+			IsLink:           e.IsLink,
+			UID:              e.UID,
+			GID:              e.GID,
+			Xattrs:           e.Xattrs,
+			Backup:           e.Backup,
+			BackupUnreliable: e.BackupUnreliable,
 		}
 	}
 
