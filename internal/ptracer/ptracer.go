@@ -1045,6 +1045,11 @@ func snapshotIfNew(st *state, path string) {
 	dst := filepath.Join(st.backupDir, name)
 	if err := copyFile(path, dst); err == nil {
 		t.backup = name
+	} else {
+		// Pre-image bytes are unavailable; mark the entry so the
+		// uninstaller won't mistake a metadata-only revert for a
+		// content restore.
+		t.backupUnreliable = true
 	}
 }
 

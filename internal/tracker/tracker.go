@@ -334,6 +334,11 @@ func Run(opts Options, backupDir string) (*Result, error) {
 		dst := filepath.Join(backupDir, name)
 		if err := CopyFile(path, dst); err == nil {
 			t.backup = name
+		} else {
+			// Pre-image bytes are unavailable; mark the entry so the
+			// uninstaller won't mistake a metadata-only revert for a
+			// content restore.
+			t.backupUnreliable = true
 		}
 	}
 
