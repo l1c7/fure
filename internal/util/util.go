@@ -5,49 +5,118 @@ import (
 	"encoding/hex"
 	"io"
 	"os"
-	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 )
 
-// SudoUserIDs returns (uid, gid, ok) for SUDO_USER when fure is running
-// as root via sudo. Returns ok=false when we're not root, there's no
-// SUDO_USER, or the lookup fails.
-func SudoUserIDs() (int, int, bool) {
-	if os.Geteuid() != 0 {
-		return 0, 0, false
+// UnixMode returns an os.FileMode's permission and special bits in
+// traditional Unix octal layout (04000 setuid, 02000 setgid, 01000
+// sticky) so it round-trips through the manifest's octal mode strings.
+func UnixMode(m os.FileMode) os.FileMode {
+	out := m.Perm()
+	if m&os.ModeSetuid != 0 {
+		out |= 0o4000
 	}
-	name := os.Getenv("SUDO_USER")
-	if name == "" || name == "root" {
-		return 0, 0, false
+	if m&os.ModeSetgid != 0 {
+		out |= 0o2000
 	}
-	u, err := user.Lookup(name)
-	if err != nil {
-		return 0, 0, false
+	if m&os.ModeSticky != 0 {
+		out |= 0o1000
 	}
-	uid, err1 := strconv.Atoi(u.Uid)
-	gid, err2 := strconv.Atoi(u.Gid)
-	if err1 != nil || err2 != nil {
-		return 0, 0, false
-	}
-	return uid, gid, true
+	return out
 }
 
-// ChownTree chowns path and everything under it to uid/gid. Silent on
-// missing paths; logs the first error back from filepath.WalkDir but
-// keeps going. Only chowns if the current owner differs.
-func ChownTree(root string, uid, gid int) error {
-	return filepath.WalkDir(root, func(p string, _ os.DirEntry, err error) error {
-		if err != nil {
-			if os.IsNotExist(err) {
-				return nil
-			}
-			return err
+// FileModeFromUnix converts traditional Unix permission/special bits
+// (as parsed from an octal string like "04755") into the os.FileMode
+// flags os.Chmod expects.
+func FileModeFromUnix(mode uint32) os.FileMode {
+	out := os.FileMode(mode & 0o777)
+	if mode&0o4000 != 0 {
+		out |= os.ModeSetuid
+	}
+	if mode&0o2000 != 0 {
+		out |= os.ModeSetgid
+	}
+	if mode&0o1000 != 0 {
+		out |= os.ModeSticky
+	}
+	return out
+}
+
+// CreateTempSibling creates a uniquely named temporary file in dst's
+// directory, with O_EXCL so a pre-planted symlink or predictable
+// ".tmp"/".partial" path can't be followed. The caller renames or
+// removes the returned path.
+func CreateTempSibling(dst string, perm os.FileMode) (*os.File, string, error) {
+	dir := filepath.Dir(dst)
+	f, err := os.CreateTemp(dir, ".fure-tmp-*")
+	if err != nil {
+		return nil, "", err
+	}
+	name := f.Name()
+	if err := f.Chmod(perm); err != nil {
+		f.Close()
+		os.Remove(name)
+		return nil, "", err
+	}
+	return f, name, nil
+}
+
+// WriteFileAtomic writes data to path via a unique sibling temp file
+// and rename, never following a pre-existing destination symlink.
+func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
+	f, tmp, err := CreateTempSibling(path, perm)
+	if err != nil {
+		return err
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = f.Close()
+			_ = os.Remove(tmp)
 		}
-		return os.Lchown(p, uid, gid)
-	})
+	}()
+	if _, err := f.Write(data); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+// BackupFilename returns a collision-resistant filename for an absolute
+// path inside a package's backup directory. It includes a hash of the
+// full path so paths that flatten to the same readable stem (e.g.
+// "/a/b_c" and "/a_b/c") never share a backup, including across the
+// prescan and tracer phases which use independent state.
+func BackupFilename(path string) string {
+	sum := sha256.Sum256([]byte(path))
+	stem := strings.TrimPrefix(path, "/")
+	if stem == "" {
+		stem = "root"
+	}
+	var b strings.Builder
+	for i := 0; i < len(stem) && b.Len() < 120; i++ {
+		c := stem[i]
+		switch {
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '.', c == '_', c == '-':
+			b.WriteByte(c)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	stem = strings.Trim(b.String(), ".")
+	if stem == "" {
+		stem = "root"
+	}
+	return stem + "-" + hex.EncodeToString(sum[:])
 }
 
 // SHA256File hashes a regular file or symlink. For a symlink it hashes the
@@ -110,7 +179,7 @@ func Stat(path string) (*StatInfo, error) {
 		return nil, err
 	}
 	si := &StatInfo{
-		Mode:   st.Mode().Perm(),
+		Mode:   UnixMode(st.Mode()),
 		IsDir:  st.IsDir(),
 		IsLink: st.Mode()&os.ModeSymlink != 0,
 		Size:   st.Size(),

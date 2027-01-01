@@ -230,7 +230,11 @@ func Uninstall(opts Options) (*Report, error) {
 				rep.Restored = append(rep.Restored, f.Path)
 				continue
 			}
-			src := filepath.Join(manifest.BackupDir(opts.Name), f.Backup)
+			src, err := safeBackupPath(opts.Name, f.Backup)
+			if err != nil {
+				rep.Errors = append(rep.Errors, fmt.Sprintf("restore %s: %v", f.Path, err))
+				continue
+			}
 			if err := tracker.CopyFile(src, f.Path); err != nil {
 				rep.Errors = append(rep.Errors, fmt.Sprintf("restore %s: %v", f.Path, err))
 			} else {
@@ -241,6 +245,10 @@ func Uninstall(opts Options) (*Report, error) {
 			if !opts.RestoreModified {
 				continue
 			}
+			if f.BackupUnreliable {
+				rep.Errors = append(rep.Errors, fmt.Sprintf("resurrect %s: backup is unreliable or unavailable", f.Path))
+				continue
+			}
 			if f.Backup == "" {
 				rep.Errors = append(rep.Errors, fmt.Sprintf("resurrect %s: no backup", f.Path))
 				continue
@@ -249,7 +257,11 @@ func Uninstall(opts Options) (*Report, error) {
 				rep.Restored = append(rep.Restored, f.Path)
 				continue
 			}
-			src := filepath.Join(manifest.BackupDir(opts.Name), f.Backup)
+			src, err := safeBackupPath(opts.Name, f.Backup)
+			if err != nil {
+				rep.Errors = append(rep.Errors, fmt.Sprintf("resurrect %s: %v", f.Path, err))
+				continue
+			}
 			if err := os.MkdirAll(filepath.Dir(f.Path), 0o755); err != nil {
 				rep.Errors = append(rep.Errors, fmt.Sprintf("resurrect %s: %v", f.Path, err))
 				continue
@@ -257,6 +269,7 @@ func Uninstall(opts Options) (*Report, error) {
 			if err := tracker.CopyFile(src, f.Path); err != nil {
 				rep.Errors = append(rep.Errors, fmt.Sprintf("resurrect %s: %v", f.Path, err))
 			} else {
+				restoreMetadata(f, &rep.Errors)
 				rep.Restored = append(rep.Restored, f.Path)
 			}
 		}
@@ -498,6 +511,27 @@ func Uninstall(opts Options) (*Report, error) {
 	return rep, nil
 }
 
+// safeBackupPath validates that backup is a single basename confined to
+// the package's backup directory and that the backup file is a regular
+// file (not a symlink planted in the store).
+func safeBackupPath(pkgName, backup string) (string, error) {
+	if backup == "" || backup == "." || backup == ".." ||
+		filepath.Base(backup) != backup ||
+		strings.ContainsAny(backup, `/\`) ||
+		strings.ContainsRune(backup, 0) {
+		return "", fmt.Errorf("unsafe backup name %q", backup)
+	}
+	src := filepath.Join(manifest.BackupDir(pkgName), backup)
+	fi, err := os.Lstat(src)
+	if err != nil {
+		return "", err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("backup %q is not a regular file", backup)
+	}
+	return src, nil
+}
+
 // restoreMetadata applies mode + owner + xattrs recorded on the manifest
 // entry back onto f.Path. Each sub-step errors independently so a chmod
 // failure doesn't stop an xattr restore. Errors are appended to errs.
@@ -550,13 +584,18 @@ func isZeroMode(mode string) bool {
 	return err == nil && n == 0
 }
 
-// chmodFromString parses an octal mode string ("0644") and applies it.
+// chmodFromString parses an octal mode string ("0644", "04755") and
+// applies it, translating Unix special bits into the os.FileMode flags
+// os.Chmod requires (setuid/setgid/sticky).
 func chmodFromString(path, mode string) error {
 	n, err := strconv.ParseUint(mode, 8, 32)
 	if err != nil {
 		return err
 	}
-	return os.Chmod(path, os.FileMode(n))
+	if n > 0o7777 {
+		return fmt.Errorf("invalid mode %q", mode)
+	}
+	return os.Chmod(path, util.FileModeFromUnix(uint32(n)))
 }
 
 // firstForeignOwnedPath walks the manifest's CREATED entries and returns
@@ -701,6 +740,10 @@ func runCmd(name string, args ...string) error {
 // removeAppendedLines' two accepted forms (with and without a trailing
 // newline on the final line).
 func currentContainsAddedLines(path string, added []string) bool {
+	st, err := os.Lstat(path)
+	if err != nil || st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+		return false
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return false
@@ -725,6 +768,17 @@ func findAddedBlock(content string, added []string) int {
 // Returns (true, nil) on success, (false, nil) if the block isn't found
 // verbatim (user reformatted it; fall back to whole-file restore).
 func removeAppendedLines(path string, added []string) (bool, error) {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return false, err
+	}
+	// Refuse to read/write through a symlink: a user can replace a tracked
+	// dotfile with a link to a root-owned file and rely on a root uninstall
+	// to rewrite the link target. The backup-restore path uses rename and
+	// is already safe; this in-place path must be too.
+	if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+		return false, fmt.Errorf("not a regular file")
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return false, err
@@ -738,12 +792,22 @@ func removeAppendedLines(path string, added []string) (bool, error) {
 			continue
 		}
 		trimmed := content[:i] + content[i+len(block):]
-		st, _ := os.Stat(path)
-		mode := os.FileMode(0o644)
-		if st != nil {
-			mode = st.Mode().Perm()
+		f, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NOFOLLOW, 0)
+		if err != nil {
+			return false, err
 		}
-		return true, os.WriteFile(path, []byte(trimmed), mode)
+		if err := f.Truncate(0); err != nil {
+			f.Close()
+			return false, err
+		}
+		if _, err := f.Write([]byte(trimmed)); err != nil {
+			f.Close()
+			return false, err
+		}
+		if err := f.Close(); err != nil {
+			return false, err
+		}
+		return true, nil
 	}
 	return false, nil
 }

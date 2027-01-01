@@ -1,6 +1,7 @@
 package manifest
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -82,6 +83,58 @@ func TestLoadMissing(t *testing.T) {
 	withTempHome(t)
 	if _, err := Load("nope"); err == nil {
 		t.Fatal("want error for missing manifest")
+	}
+}
+
+func TestValidateRejectsUnsafeEntries(t *testing.T) {
+	withTempHome(t)
+	store := os.Getenv("FURE_HOME")
+	cases := []struct {
+		name string
+		f    File
+	}{
+		{"relative path", File{Path: "etc/passwd", Op: Created}},
+		{"unclean path", File{Path: "/etc/../etc/passwd", Op: Created}},
+		{"root path", File{Path: "/", Op: Created}},
+		{"empty path", File{Path: "", Op: Created}},
+		{"NUL path", File{Path: "/etc/pass\x00wd", Op: Created}},
+		{"store path", File{Path: filepath.Join(store, "packages", "x"), Op: Created}},
+		{"bad op", File{Path: "/opt/x", Op: "BOGUS"}},
+		{"backup traversal", File{Path: "/opt/x", Op: Modified, Backup: "../victim"}},
+		{"backup subdir", File{Path: "/opt/x", Op: Modified, Backup: "sub/victim"}},
+		{"backup dot", File{Path: "/opt/x", Op: Modified, Backup: ".."}},
+	}
+	for _, tc := range cases {
+		m := &Manifest{Name: "demo", Files: []File{tc.f}}
+		if err := m.Validate(); err == nil {
+			t.Errorf("%s: Validate accepted unsafe entry %+v", tc.name, tc.f)
+		}
+	}
+	good := &Manifest{Name: "demo", Files: []File{
+		{Path: "/opt/demo/bin/demo", Op: Created},
+		{Path: "/home/x/.bashrc", Op: Modified, Backup: "home_x_.bashrc-abc"},
+	}}
+	if err := good.Validate(); err != nil {
+		t.Errorf("Validate rejected safe manifest: %v", err)
+	}
+}
+
+func TestLoadRejectsForgedManifest(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("FURE_HOME", dir)
+	pkgDir := filepath.Join(dir, "packages", "forged")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	forged := &Manifest{Name: "forged", Files: []File{
+		{Path: "/etc/passwd", Op: Modified, Backup: "../../../../etc/shadow"},
+	}}
+	b, _ := json.Marshal(forged)
+	if err := os.WriteFile(filepath.Join(pkgDir, "manifest.json"), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load("forged"); err == nil {
+		t.Fatal("Load accepted forged manifest with traversal backup")
 	}
 }
 

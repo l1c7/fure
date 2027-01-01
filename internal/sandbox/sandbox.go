@@ -333,30 +333,36 @@ func fetch(url, dst string) error {
 	if resp.StatusCode/100 != 2 {
 		return fmt.Errorf("HTTP %s", resp.Status)
 	}
-	tmp := dst + ".partial"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	f, tmp, err := util.CreateTempSibling(dst, 0o755)
 	if err != nil {
 		return err
 	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+		}
+	}()
 	n, err := io.Copy(f, resp.Body)
 	closeErr := f.Close()
 	if err != nil {
-		os.Remove(tmp)
 		return err
 	}
 	if closeErr != nil {
-		os.Remove(tmp)
 		return closeErr
 	}
 	if resp.ContentLength >= 0 && n != resp.ContentLength {
-		os.Remove(tmp)
 		return fmt.Errorf("short read: got %d want %d", n, resp.ContentLength)
 	}
 	if n == 0 {
-		os.Remove(tmp)
 		return fmt.Errorf("empty body from %s", url)
 	}
-	return os.Rename(tmp, dst)
+	if err := os.Rename(tmp, dst); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func runWithTimeout(cmd *exec.Cmd, timeout time.Duration) error {

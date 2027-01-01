@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -333,6 +334,199 @@ func TestUninstallDrift(t *testing.T) {
 	_, err = Uninstall(Options{Name: "demo", Force: true, Stdout: &out, Stderr: &errBuf})
 	if err != nil {
 		t.Fatalf("force should succeed: %v", err)
+	}
+}
+
+func TestUninstallResurrectRestoresMetadata(t *testing.T) {
+	setupTempHome(t)
+	sandbox := t.TempDir()
+	target := filepath.Join(sandbox, ".bashrc")
+	backupsDir := manifest.BackupDir("res")
+	if err := os.MkdirAll(backupsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	backupName := util.BackupFilename(target)
+	if err := os.WriteFile(filepath.Join(backupsDir, backupName), []byte("original\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	probe := filepath.Join(sandbox, "probe")
+	if err := os.WriteFile(probe, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	preXattrs := map[string]string(nil)
+	if syscall.Setxattr(probe, "user.fure_test", []byte("base"), 0) == nil {
+		preXattrs = map[string]string{"user.fure_test": "62617365"} // hex("base")
+		_ = syscall.Removexattr(probe, "user.fure_test")
+	}
+	m := &manifest.Manifest{Name: "res", InstalledAt: time.Now().UTC(), Files: []manifest.File{{
+		Path:      target,
+		Op:        manifest.Deleted,
+		Backup:    backupName,
+		PreMode:   "0640",
+		PreUID:    os.Getuid(),
+		PreGID:    os.Getgid(),
+		PreXattrs: preXattrs,
+	}}}
+	if err := m.Write(); err != nil {
+		t.Fatal(err)
+	}
+	idx, _ := manifest.LoadIndex()
+	idx.Upsert(m)
+	_ = idx.Save()
+
+	var out, errBuf bytes.Buffer
+	rep, err := Uninstall(Options{Name: "res", RestoreModified: true, Stdout: &out, Stderr: &errBuf})
+	if err != nil {
+		t.Fatalf("Uninstall: %v\nstderr: %s", err, errBuf.String())
+	}
+	if len(rep.Errors) != 0 {
+		t.Fatalf("unexpected errors: %v", rep.Errors)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("target not resurrected: %v", err)
+	}
+	if string(got) != "original\n" {
+		t.Errorf("content = %q, want original", got)
+	}
+	st, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0o640 {
+		t.Errorf("restored mode = %o, want 0640", st.Mode().Perm())
+	}
+	if preXattrs != nil {
+		val := make([]byte, 16)
+		n, err := syscall.Getxattr(target, "user.fure_test", val)
+		if err != nil || string(val[:n]) != "base" {
+			t.Errorf("restored xattr = %q, err %v; want base", val[:n], err)
+		}
+	}
+}
+
+func TestUninstallRejectsBackupSymlink(t *testing.T) {
+	setupTempHome(t)
+	sandbox := t.TempDir()
+	target := filepath.Join(sandbox, ".bashrc")
+	if err := os.WriteFile(target, []byte("current"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	victim := filepath.Join(sandbox, "victim")
+	if err := os.WriteFile(victim, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	backupsDir := manifest.BackupDir("sym")
+	if err := os.MkdirAll(backupsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, filepath.Join(backupsDir, "bashrc")); err != nil {
+		t.Fatal(err)
+	}
+	m := &manifest.Manifest{Name: "sym", InstalledAt: time.Now().UTC(), Files: []manifest.File{{
+		Path: target, Op: manifest.Modified, Backup: "bashrc",
+	}}}
+	if err := m.Write(); err != nil {
+		t.Fatal(err)
+	}
+	idx, _ := manifest.LoadIndex()
+	idx.Upsert(m)
+	_ = idx.Save()
+
+	var out, errBuf bytes.Buffer
+	rep, err := Uninstall(Options{Name: "sym", RestoreModified: true, Stdout: &out, Stderr: &errBuf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Errors) == 0 {
+		t.Fatal("expected symlink backup to be rejected")
+	}
+	if b, _ := os.ReadFile(target); string(b) != "current" {
+		t.Errorf("target changed via symlink backup: %q", b)
+	}
+	if b, _ := os.ReadFile(victim); string(b) != "secret" {
+		t.Errorf("symlink target modified: %q", b)
+	}
+}
+
+func TestRestoreMetadataAppliesSpecialBits(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tool")
+	if err := os.WriteFile(path, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var errs []string
+	restoreMetadata(manifest.File{Path: path, PreMode: "04755"}, &errs)
+	if len(errs) != 0 {
+		t.Fatalf("restoreMetadata: %v", errs)
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0o755 || st.Mode()&os.ModeSetuid == 0 {
+		t.Errorf("mode = %v (%o), want setuid + 0755", st.Mode(), st.Mode().Perm())
+	}
+}
+
+func TestUninstallRejectsForgedManifest(t *testing.T) {
+	setupTempHome(t)
+	sandbox := t.TempDir()
+	victim := filepath.Join(sandbox, "victim")
+	if err := os.WriteFile(victim, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	forged := &manifest.Manifest{Name: "forged", InstalledAt: time.Now().UTC(), Files: []manifest.File{
+		{Path: victim, Op: manifest.Created},
+		{Path: filepath.Join(sandbox, "other"), Op: manifest.Modified, Backup: "../../../../etc/passwd"},
+	}}
+	if err := forged.Write(); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if _, err := Uninstall(Options{Name: "forged", RestoreModified: true, Force: true, Stdout: &out, Stderr: &errBuf}); err == nil {
+		t.Fatal("Uninstall accepted a forged manifest; expected validation error")
+	}
+	if b, err := os.ReadFile(victim); err != nil || string(b) != "secret" {
+		t.Fatalf("forged manifest deleted/altered victim: content=%q err=%v", b, err)
+	}
+}
+
+func TestUninstallAddedLinesRefusesSymlinkTarget(t *testing.T) {
+	setupTempHome(t)
+	sandbox := t.TempDir()
+	victim := filepath.Join(sandbox, "victim")
+	block := "export PATH=\"$HOME/.bun/bin:$PATH\""
+	if err := os.WriteFile(victim, []byte("# root file\n"+block+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(sandbox, ".bashrc")
+	if err := os.Symlink(victim, target); err != nil {
+		t.Fatal(err)
+	}
+	m := &manifest.Manifest{Name: "sym", InstalledAt: time.Now().UTC(), Files: []manifest.File{{
+		Path:       target,
+		Op:         manifest.Modified,
+		AddedLines: []string{block},
+	}}}
+	if err := m.Write(); err != nil {
+		t.Fatal(err)
+	}
+	idx, _ := manifest.LoadIndex()
+	idx.Upsert(m)
+	_ = idx.Save()
+
+	var out, errBuf bytes.Buffer
+	rep, err := Uninstall(Options{Name: "sym", RestoreModified: true, Stdout: &out, Stderr: &errBuf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Restored) != 0 {
+		t.Fatalf("symlink target reported restored: %v", rep.Restored)
+	}
+	if b, err := os.ReadFile(victim); err != nil || string(b) != "# root file\n"+block+"\n" {
+		t.Fatalf("victim altered through symlink: content=%q err=%v", b, err)
 	}
 }
 

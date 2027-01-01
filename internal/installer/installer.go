@@ -550,13 +550,6 @@ func Install(opts Options) error {
 		Source: m.Source, Script: m.ScriptSHA256, Files: len(m.Files),
 	})
 
-	// If we're root via sudo, hand ownership of everything fure wrote
-	// back to the invoking user so they can `fure list` / inspect
-	// backups without needing sudo.
-	if uid, gid, ok := util.SudoUserIDs(); ok {
-		_ = util.ChownTree(paths.DataDir(), uid, gid)
-	}
-
 	status := "installed"
 	if m.InstallFailed {
 		status = "installed (with errors — install script exited non-zero)"
@@ -645,19 +638,23 @@ func fetch(url, dst string) error {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("http %s", resp.Status)
 	}
-	tmp := dst + ".partial"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o755)
+	f, tmp, err := util.CreateTempSibling(dst, 0o755)
 	if err != nil {
 		return err
 	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+		}
+	}()
 	n, err := io.Copy(f, resp.Body)
 	closeErr := f.Close()
 	if err != nil {
-		os.Remove(tmp)
 		return fmt.Errorf("read body: %w", err)
 	}
 	if closeErr != nil {
-		os.Remove(tmp)
 		return fmt.Errorf("close tmp: %w", closeErr)
 	}
 	// Content-Length check: if the server declared a size, enforce it.
@@ -665,14 +662,16 @@ func fetch(url, dst string) error {
 	// treat that as an error (common and legitimate), but we do refuse an
 	// empty body.
 	if resp.ContentLength >= 0 && n != resp.ContentLength {
-		os.Remove(tmp)
 		return fmt.Errorf("short read: got %d bytes, server declared %d", n, resp.ContentLength)
 	}
 	if n == 0 {
-		os.Remove(tmp)
 		return fmt.Errorf("empty body from %s", url)
 	}
-	return os.Rename(tmp, dst)
+	if err := os.Rename(tmp, dst); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // fetchUA returns a short version string for the User-Agent header. Falls

@@ -340,6 +340,15 @@ $XDG_DATA_HOME/fure/   (or ~/.local/share/fure/, or $FURE_HOME)
     └── backups/         pre-install copies of MODIFIED files
 ```
 
+When fure runs as root, its store is always the root account's
+`~/.local/share/fure` (typically `/root/.local/share/fure`), ignoring
+`$HOME`, `$XDG_DATA_HOME`, and `$SUDO_USER`. It is created mode `0700`
+and fure refuses to use a root store whose directory or ancestors are
+owned by another user or group/world-writable. `$FURE_HOME` still
+overrides the location if it passes the same checks. The install
+script itself still runs with the invoking user's `$HOME` (when via
+`sudo`).
+
 ## Environment
 
 ```

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/l1c7/fure/internal/manifest"
+	"github.com/l1c7/fure/internal/util"
 )
 
 func requireStrace(t *testing.T) {
@@ -172,6 +173,56 @@ chmod 755 "$HOME/.bashrc"
 	}
 	if f.Backup != "prescanned_bashrc" {
 		t.Errorf("Backup = %q, want prescanned_bashrc", f.Backup)
+	}
+}
+
+// TestFallbackPrescanDeletedPropagatesMetadata verifies DELETED entries
+// carry mode/owner/xattrs and the backup name through the fallback path
+// (using a prescan baseline, since the post-syscall strace snapshot cannot
+// stat an already-unlinked file).
+func TestFallbackPrescanDeletedPropagatesMetadata(t *testing.T) {
+	requireStrace(t)
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(home, "goner")
+	if err := os.WriteFile(target, []byte("gone\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(target, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	backupDir := filepath.Join(root, "backups")
+	if err := os.MkdirAll(backupDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	backupName := util.BackupFilename(target)
+	if err := os.WriteFile(filepath.Join(backupDir, backupName), []byte("gone\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	sha, _ := util.SHA256File(target)
+	prescan := map[string]*PrescanEntry{
+		target: {
+			Exists: true, SHA256: sha, Mode: "0640", ModeBits: 0o640,
+			UID: os.Getuid(), GID: os.Getgid(), Backup: backupName,
+		},
+	}
+	res := runFallbackScript(t, root, `rm "$HOME/goner"
+`, prescan)
+	f := findFile(res.Files, target)
+	if f == nil || f.Op != manifest.Deleted {
+		t.Fatalf("goner = %+v, want DELETED", f)
+	}
+	if f.PreMode != "0640" {
+		t.Errorf("PreMode = %q, want 0640", f.PreMode)
+	}
+	if f.PreUID != os.Getuid() || f.PreGID != os.Getgid() {
+		t.Errorf("PreUID/PreGID = %d/%d, want %d/%d", f.PreUID, f.PreGID, os.Getuid(), os.Getgid())
+	}
+	if f.Backup != backupName {
+		t.Errorf("Backup = %q, want %q", f.Backup, backupName)
 	}
 }
 

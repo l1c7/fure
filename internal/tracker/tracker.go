@@ -267,7 +267,6 @@ func Run(opts Options, backupDir string) (*Result, error) {
 
 	p := parser.New(initialCWD)
 	byPath := map[string]*touched{}
-	usedBackupNames := map[string]int{}
 	var scratch []parser.Event
 
 	// Seed byPath with prescan entries so their pre-image data wins over
@@ -330,7 +329,7 @@ func Run(opts Options, backupDir string) (*Result, error) {
 			t.backupUnreliable = true
 			return
 		}
-		name := uniqueBackupName(path, usedBackupNames)
+		name := util.BackupFilename(path)
 		dst := filepath.Join(backupDir, name)
 		if err := CopyFile(path, dst); err == nil {
 			t.backup = name
@@ -473,6 +472,15 @@ func Run(opts Options, backupDir string) (*Result, error) {
 		case manifest.Deleted:
 			f.PreSHA256 = t.preSHA
 			f.Backup = t.backup
+			f.BackupUnreliable = t.backupUnreliable
+			if t.preStat != nil {
+				f.PreMode = fmt.Sprintf("0%o", uint32(t.preStat.Mode))
+				f.PreUID = t.preStat.UID
+				f.PreGID = t.preStat.GID
+				if len(t.preStat.Xattrs) > 0 {
+					f.PreXattrs = t.preStat.Xattrs
+				}
+			}
 		}
 
 		result.Files = append(result.Files, f)
@@ -664,19 +672,6 @@ func maxBackupBytes() int64 {
 	return 1024 * 1024 * 1024
 }
 
-func uniqueBackupName(path string, used map[string]int) string {
-	base := strings.ReplaceAll(strings.TrimPrefix(path, "/"), "/", "_")
-	if base == "" {
-		base = "root"
-	}
-	n := used[base]
-	used[base] = n + 1
-	if n == 0 {
-		return base
-	}
-	return fmt.Sprintf("%s.%d", base, n)
-}
-
 // CopyFile copies src to dst preserving mode. Used by the installer path to
 // snapshot pre-images, and by the uninstaller to restore them.
 //
@@ -695,32 +690,42 @@ func CopyFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	tmp := dst + ".tmp"
-	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, st.Mode().Perm())
+	out, tmp, err := util.CreateTempSibling(dst, st.Mode().Perm())
 	if err != nil {
 		return err
 	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = out.Close()
+			_ = os.Remove(tmp)
+		}
+	}()
 	// Try reflink first. FICLONE is "copy whole file". Zero data moved;
 	// src keeps its blocks, dst gets new references to them, writes to
 	// either one allocate new blocks (CoW).
 	const FICLONE = 0x40049409
 	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, out.Fd(), FICLONE, in.Fd()); errno == 0 {
 		if err := out.Close(); err != nil {
-			os.Remove(tmp)
 			return err
 		}
-		return os.Rename(tmp, dst)
+		if err := os.Rename(tmp, dst); err != nil {
+			return err
+		}
+		cleanup = false
+		return nil
 	}
 	// Reflink unavailable (ENOTSUP/EXDEV/EOPNOTSUPP/EINVAL on non-CoW
 	// filesystems, EBADF if fds don't play together). Fall back.
 	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		os.Remove(tmp)
 		return err
 	}
 	if err := out.Close(); err != nil {
-		os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, dst)
+	if err := os.Rename(tmp, dst); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }

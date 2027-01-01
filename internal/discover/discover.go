@@ -433,7 +433,17 @@ func underAny(p string, roots []string) bool {
 }
 
 func fileModeOctal(m os.FileMode) string {
-	return sprintfOctal(uint32(m.Perm()))
+	n := uint32(m.Perm())
+	if m&os.ModeSetuid != 0 {
+		n |= 0o4000
+	}
+	if m&os.ModeSetgid != 0 {
+		n |= 0o2000
+	}
+	if m&os.ModeSticky != 0 {
+		n |= 0o1000
+	}
+	return sprintfOctal(n)
 }
 
 func sprintfOctal(n uint32) string {

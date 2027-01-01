@@ -117,6 +117,7 @@ func cmdDryRunImpl(args []string) error {
 		"--unshare-pid",
 		"--unshare-ipc",
 		"--unshare-uts",
+		"--unshare-net",
 		"--unshare-cgroup-try",
 		"--new-session",
 		"--proc", "/proc",
@@ -146,7 +147,7 @@ func cmdDryRunImpl(args []string) error {
 	// install's stdout/stderr to /out.
 	wrapperScript := `#!/bin/sh
 set +e
-` + *shell + ` /tmp/install.sh > /out/stdout.log 2> /out/stderr.log
+"$1" /tmp/install.sh > /out/stdout.log 2> /out/stderr.log
 RC=$?
 echo $RC > /out/rc
 # Walk every tmpfs root and list what was written. The tmpfs is empty
@@ -163,7 +164,7 @@ exit $RC
 	}
 	wrap = append(wrap, "--ro-bind", wrapperPath, "/tmp/wrap.sh")
 
-	cmd := exec.Command("bwrap", append(wrap, "/bin/sh", "/tmp/wrap.sh")...)
+	cmd := exec.Command("bwrap", append(wrap, "/bin/sh", "/tmp/wrap.sh", *shell)...)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
 
@@ -259,28 +260,34 @@ func fetchURL(url, path string) error {
 	if resp.StatusCode/100 != 2 {
 		return fmt.Errorf("HTTP %s", resp.Status)
 	}
-	tmp := path + ".partial"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	f, tmp, err := util.CreateTempSibling(path, 0o755)
 	if err != nil {
 		return err
 	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+		}
+	}()
 	n, err := io.Copy(f, resp.Body)
 	closeErr := f.Close()
 	if err != nil {
-		os.Remove(tmp)
 		return err
 	}
 	if closeErr != nil {
-		os.Remove(tmp)
 		return closeErr
 	}
 	if resp.ContentLength >= 0 && n != resp.ContentLength {
-		os.Remove(tmp)
 		return fmt.Errorf("short read: got %d bytes, server declared %d", n, resp.ContentLength)
 	}
 	if n == 0 {
-		os.Remove(tmp)
 		return fmt.Errorf("empty body from %s", url)
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }

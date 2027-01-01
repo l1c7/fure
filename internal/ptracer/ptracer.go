@@ -181,13 +181,12 @@ func Run(opts Options, backupDir string) (*Result, error) {
 	}
 
 	st := &state{
-		rootPID:     rootPID,
-		tracees:     map[int]*tracee{rootPID: {pid: rootPID, attached: true}},
-		byPath:      map[string]*touched{},
-		usedBackups: map[string]int{},
-		backupDir:   backupDir,
-		maxBackup:   maxBackupBytes(),
-		log:         logW,
+		rootPID:   rootPID,
+		tracees:   map[int]*tracee{rootPID: {pid: rootPID, attached: true}},
+		byPath:    map[string]*touched{},
+		backupDir: backupDir,
+		maxBackup: maxBackupBytes(),
+		log:       logW,
 	}
 	// Seed prescan. Also synthesize a util.StatInfo from the prescan
 	// data so the downstream "capture Pre* metadata on Modified"
@@ -383,6 +382,15 @@ func Run(opts Options, backupDir string) (*Result, error) {
 		case manifest.Deleted:
 			f.PreSHA256 = t.preSHA
 			f.Backup = t.backup
+			f.BackupUnreliable = t.backupUnreliable
+			if t.preStat != nil {
+				f.PreMode = fmt.Sprintf("0%o", uint32(t.preStat.Mode))
+				f.PreUID = t.preStat.UID
+				f.PreGID = t.preStat.GID
+				if len(t.preStat.Xattrs) > 0 {
+					f.PreXattrs = t.preStat.Xattrs
+				}
+			}
 		}
 		result.Files = append(result.Files, f)
 	}
@@ -424,13 +432,12 @@ type state struct {
 	rootExitStatus int
 
 	// tracees keyed by pid. Each entry has its own cwd.
-	mu          sync.Mutex
-	tracees     map[int]*tracee
-	byPath      map[string]*touched
-	usedBackups map[string]int
-	backupDir   string
-	maxBackup   int64
-	log         io.Writer
+	mu        sync.Mutex
+	tracees   map[int]*tracee
+	byPath    map[string]*touched
+	backupDir string
+	maxBackup int64
+	log       io.Writer
 
 	// signals collected across the whole trace, surfaced in the manifest
 	// so uninstall can warn the user that what fure recorded is less than
@@ -1041,7 +1048,7 @@ func snapshotIfNew(st *state, path string) {
 		t.backupUnreliable = true
 		return
 	}
-	name := uniqueBackupName(path, st.usedBackups)
+	name := util.BackupFilename(path)
 	dst := filepath.Join(st.backupDir, name)
 	if err := copyFile(path, dst); err == nil {
 		t.backup = name
@@ -1245,19 +1252,6 @@ func classify(t *touched, postExists bool) (manifest.FileOp, bool) {
 
 const sha256Empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
-func uniqueBackupName(path string, used map[string]int) string {
-	base := strings.ReplaceAll(strings.TrimPrefix(path, "/"), "/", "_")
-	if base == "" {
-		base = "root"
-	}
-	n := used[base]
-	used[base] = n + 1
-	if n == 0 {
-		return base
-	}
-	return fmt.Sprintf("%s.%d", base, n)
-}
-
 func copyFile(src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
@@ -1268,21 +1262,28 @@ func copyFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	tmp := dst + ".tmp"
-	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, st.Mode().Perm())
+	out, tmp, err := util.CreateTempSibling(dst, st.Mode().Perm())
 	if err != nil {
 		return err
 	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = out.Close()
+			_ = os.Remove(tmp)
+		}
+	}()
 	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		os.Remove(tmp)
 		return err
 	}
 	if err := out.Close(); err != nil {
-		os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, dst)
+	if err := os.Rename(tmp, dst); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // peekArgv reads argv from a tracee at argvPtr (a char **), returning at

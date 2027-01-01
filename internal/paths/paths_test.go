@@ -1,6 +1,8 @@
 package paths
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -51,6 +53,42 @@ func TestLayoutPaths(t *testing.T) {
 	}
 	if IndexFile() != "/tmp/fure-x/index.json" {
 		t.Fatalf("IndexFile: %s", IndexFile())
+	}
+}
+
+func TestValidateRootOwnedChainRejectsUnsafe(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("temp dir is root-owned when the test suite runs as root")
+	}
+	// Temp dirs are owned by the invoking non-root user, which is exactly
+	// the store shape root mode must reject.
+	dir := t.TempDir()
+	if err := validateRootOwnedChain(dir, true); err == nil {
+		t.Fatalf("validateRootOwnedChain(%q) accepted a non-root-owned store", dir)
+	}
+	linkDir := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(dir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateRootOwnedChain(linkDir, true); err == nil {
+		t.Fatal("validateRootOwnedChain accepted a symlink store path")
+	}
+}
+
+func TestRootDataDirIgnoresInvokerEnv(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires euid 0")
+	}
+	t.Setenv("FURE_HOME", "")
+	t.Setenv("SUDO_USER", "nobody")
+	t.Setenv("HOME", "/tmp/attacker-home")
+	t.Setenv("XDG_DATA_HOME", "/tmp/attacker-xdg")
+	got := filepath.Clean(DataDir())
+	if strings.HasPrefix(got, "/tmp/attacker") {
+		t.Fatalf("root DataDir followed invoking-user env: %s", got)
+	}
+	if strings.Contains(got, "attacker") {
+		t.Fatalf("root DataDir unexpectedly contains attacker path: %s", got)
 	}
 }
 

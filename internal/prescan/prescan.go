@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 
 	"github.com/l1c7/fure/internal/tracker"
 	"github.com/l1c7/fure/internal/util"
@@ -85,7 +84,6 @@ func Run(home, backupDir string) (map[string]*Entry, error) {
 	}
 
 	out := make(map[string]*Entry, len(defaultPaths))
-	used := map[string]int{}
 	maxBackup := maxBackupBytes()
 
 	for _, rel := range defaultPaths {
@@ -107,7 +105,7 @@ func Run(home, backupDir string) (map[string]*Entry, error) {
 		e.Xattrs = st.Xattrs
 
 		if !st.IsDir && !st.IsLink {
-			captureRegular(e, abs, backupDir, used, maxBackup)
+			captureRegular(e, abs, backupDir, maxBackup)
 		} else if st.IsLink {
 			// Writes through a symlinked dotfile land on the link target,
 			// and the tracer now resolves to that target path. Seed a
@@ -128,7 +126,7 @@ func Run(home, backupDir string) (map[string]*Entry, error) {
 						te.GID = tst.GID
 						te.Xattrs = tst.Xattrs
 						if !tst.IsDir && !tst.IsLink {
-							captureRegular(te, target, backupDir, used, maxBackup)
+							captureRegular(te, target, backupDir, maxBackup)
 						}
 					}
 					out[target] = te
@@ -140,7 +138,7 @@ func Run(home, backupDir string) (map[string]*Entry, error) {
 	return out, nil
 }
 
-func captureRegular(e *Entry, path, backupDir string, used map[string]int, maxBackup int64) {
+func captureRegular(e *Entry, path, backupDir string, maxBackup int64) {
 	if h, _ := util.SHA256File(path); h != "" {
 		e.SHA256 = h
 	}
@@ -157,7 +155,7 @@ func captureRegular(e *Entry, path, backupDir string, used map[string]int, maxBa
 			return
 		}
 	}
-	name := uniqueBackupName(path, used)
+	name := util.BackupFilename(path)
 	dst := filepath.Join(backupDir, name)
 	if err := tracker.CopyFile(path, dst); err == nil {
 		e.Backup = name
@@ -176,20 +174,4 @@ func maxBackupBytes() int64 {
 		}
 	}
 	return 1024 * 1024 * 1024
-}
-
-// uniqueBackupName produces a filename for one path inside backupDir.
-// Same scheme as the tracker's in-flight snapshotter so manifest readers
-// don't need to know which code path produced the backup.
-func uniqueBackupName(path string, used map[string]int) string {
-	base := strings.ReplaceAll(strings.TrimPrefix(path, "/"), "/", "_")
-	if base == "" {
-		base = "root"
-	}
-	n := used[base]
-	used[base] = n + 1
-	if n == 0 {
-		return base
-	}
-	return fmt.Sprintf("%s.%d", base, n)
 }

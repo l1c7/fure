@@ -174,9 +174,43 @@ func (d Daemon) Alive() bool {
 	return util.ProcessAlive(d.PID, d.StartTime)
 }
 
+// Validate checks every file entry before the uninstaller acts on it.
+// Paths must be clean absolute paths (never "/" and never inside fure's
+// own store), ops must be known, and Backup must be a single basename so
+// a manifest can't point restore/resurrect at arbitrary files or traverse
+// out of the package backup directory.
+func (m *Manifest) Validate() error {
+	store := filepath.Clean(paths.DataDir())
+	for i, f := range m.Files {
+		if f.Path == "" || f.Path == "/" || !filepath.IsAbs(f.Path) ||
+			filepath.Clean(f.Path) != f.Path || strings.ContainsRune(f.Path, 0) {
+			return fmt.Errorf("manifest %q: invalid file path %q at entry %d", m.Name, f.Path, i)
+		}
+		if store != "/" {
+			if f.Path == store || strings.HasPrefix(f.Path, store+string(os.PathSeparator)) {
+				return fmt.Errorf("manifest %q: entry %d targets fure's own store (%s)", m.Name, i, f.Path)
+			}
+		}
+		switch f.Op {
+		case Created, Modified, Deleted:
+		default:
+			return fmt.Errorf("manifest %q: invalid op %q at entry %d (%s)", m.Name, f.Op, i, f.Path)
+		}
+		if f.Backup != "" {
+			if f.Backup == "." || f.Backup == ".." ||
+				filepath.Base(f.Backup) != f.Backup ||
+				strings.ContainsAny(f.Backup, `/\`) ||
+				strings.ContainsRune(f.Backup, 0) {
+				return fmt.Errorf("manifest %q: unsafe backup name %q at entry %d", m.Name, f.Backup, i)
+			}
+		}
+	}
+	return nil
+}
+
 func (m *Manifest) Write() error {
-	dir := paths.PackageDir(m.Name)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	dir, err := paths.EnsurePackageDir(m.Name)
+	if err != nil {
 		return err
 	}
 	// Sort files by path for stable output.
@@ -185,11 +219,14 @@ func (m *Manifest) Write() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, "manifest.json"), b, 0o644)
+	return util.WriteFileAtomic(filepath.Join(dir, "manifest.json"), b, 0o644)
 }
 
 func Load(name string) (*Manifest, error) {
 	if err := paths.ValidName(name); err != nil {
+		return nil, err
+	}
+	if err := paths.ValidateRootStore(); err != nil {
 		return nil, err
 	}
 	b, err := os.ReadFile(filepath.Join(paths.PackageDir(name), "manifest.json"))
@@ -199,6 +236,9 @@ func Load(name string) (*Manifest, error) {
 	var m Manifest
 	if err := json.Unmarshal(b, &m); err != nil {
 		return nil, fmt.Errorf("parse manifest %s: %w", name, err)
+	}
+	if err := m.Validate(); err != nil {
+		return nil, err
 	}
 	return &m, nil
 }
@@ -238,6 +278,9 @@ type Index struct {
 }
 
 func LoadIndex() (*Index, error) {
+	if err := paths.ValidateRootStore(); err != nil {
+		return nil, err
+	}
 	b, err := os.ReadFile(paths.IndexFile())
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -256,14 +299,14 @@ func LoadIndex() (*Index, error) {
 }
 
 func (i *Index) Save() error {
-	if err := os.MkdirAll(paths.DataDir(), 0o755); err != nil {
+	if err := paths.EnsureDataDir(); err != nil {
 		return err
 	}
 	b, err := json.MarshalIndent(i, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(paths.IndexFile(), b, 0o644)
+	return util.WriteFileAtomic(paths.IndexFile(), b, 0o644)
 }
 
 func (i *Index) Upsert(m *Manifest) {
@@ -285,7 +328,7 @@ func (i *Index) Remove(name string) { delete(i.Packages, name) }
 // lock serializes concurrent `fure install`/`uninstall` invocations
 // that would otherwise race on read-modify-write.
 func WithIndexLock(fn func(*Index) error) error {
-	if err := os.MkdirAll(paths.DataDir(), 0o755); err != nil {
+	if err := paths.EnsureDataDir(); err != nil {
 		return err
 	}
 	lockPath := paths.IndexFile() + ".lock"
@@ -338,7 +381,7 @@ func journalPath() string { return filepath.Join(paths.DataDir(), "history.jsonl
 // AppendJournal appends e as one JSON line. Errors are non-fatal — a
 // missing journal entry is annoying, not a reason to fail the whole op.
 func AppendJournal(e JournalEntry) error {
-	if err := os.MkdirAll(paths.DataDir(), 0o755); err != nil {
+	if err := paths.EnsureDataDir(); err != nil {
 		return err
 	}
 	b, err := json.Marshal(e)

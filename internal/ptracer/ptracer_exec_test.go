@@ -9,10 +9,12 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/l1c7/fure/internal/manifest"
+	"github.com/l1c7/fure/internal/util"
 )
 
 // allowTempDir makes IsBlacklisted return false for paths under dir
@@ -56,8 +58,15 @@ func TestRunCapturesCreateModifyDelete(t *testing.T) {
 	if err := os.WriteFile(modified, []byte("baseline\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(deleted, []byte("delete-me\n"), 0o644); err != nil {
+	if err := os.WriteFile(deleted, []byte("delete-me\n"), 0o640); err != nil {
 		t.Fatal(err)
+	}
+	if err := os.Chmod(deleted, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	deletedXattr := syscall.Setxattr(deleted, "user.fure_test", []byte("before"), 0) == nil
+	if deletedXattr {
+		t.Cleanup(func() { _ = syscall.Removexattr(deleted, "user.fure_test") })
 	}
 
 	script := "set -e\n" +
@@ -103,8 +112,94 @@ func TestRunCapturesCreateModifyDelete(t *testing.T) {
 	// Deleted.
 	if f, ok := findFile(res.Files, deleted); !ok {
 		t.Errorf("no manifest entry for %s", deleted)
-	} else if f.Op != manifest.Deleted {
-		t.Errorf("%s Op = %q, want Deleted", deleted, f.Op)
+	} else {
+		if f.Op != manifest.Deleted {
+			t.Errorf("%s Op = %q, want Deleted", deleted, f.Op)
+		}
+		if f.PreMode != "0640" {
+			t.Errorf("%s PreMode = %q, want 0640", deleted, f.PreMode)
+		}
+		if f.PreUID != os.Getuid() || f.PreGID != os.Getgid() {
+			t.Errorf("%s PreUID/PreGID = %d/%d, want %d/%d", deleted, f.PreUID, f.PreGID, os.Getuid(), os.Getgid())
+		}
+		if deletedXattr && f.PreXattrs["user.fure_test"] == "" {
+			t.Errorf("%s PreXattrs missing user.fure_test: %v", deleted, f.PreXattrs)
+		}
+		if f.Backup == "" {
+			t.Errorf("%s has no backup for resurrection", deleted)
+		} else if b, err := os.ReadFile(filepath.Join(backup, f.Backup)); err != nil || string(b) != "delete-me\n" {
+			t.Errorf("%s backup = %q, err %v; want delete-me", deleted, b, err)
+		}
+	}
+}
+
+// TestRunPrescanAndTrackerBackupsDoNotCollide covers the old flattening
+// scheme where "/users/alice/.bashrc" and "/users/alice_.bashrc" both
+// mapped to "users_alice_.bashrc". Prescan and the live tracer used
+// separate used-name maps, so the later snapshot could overwrite the
+// prescanned dotfile's backup and both manifest entries shared a name.
+func TestRunPrescanAndTrackerBackupsDoNotCollide(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no /bin/sh available")
+	}
+	work := t.TempDir()
+	backup := t.TempDir()
+	allowTempDir(t, work)
+
+	dirA := filepath.Join(work, "users", "alice")
+	if err := os.MkdirAll(dirA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pathA := filepath.Join(dirA, ".bashrc")
+	pathB := filepath.Join(work, "users", "alice_.bashrc")
+	if err := os.WriteFile(pathA, []byte("A original\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pathB, []byte("B original\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	nameA := util.BackupFilename(pathA)
+	if err := os.WriteFile(filepath.Join(backup, nameA), []byte("A original\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	shaA, _ := util.SHA256File(pathA)
+	prescan := map[string]*PrescanEntry{
+		pathA: {
+			Exists: true, SHA256: shaA, Mode: "0640", ModeBits: 0o640,
+			UID: os.Getuid(), GID: os.Getgid(), Backup: nameA,
+		},
+	}
+	script := "set -e\n" +
+		"echo more >> " + pathA + "\n" +
+		"echo more >> " + pathB + "\n"
+
+	res, err := Run(Options{
+		Command: []string{"/bin/sh", "-c", script},
+		WorkDir: work,
+		Prescan: prescan,
+	}, backup)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.ExitErr != nil {
+		t.Fatalf("script failed: %v", res.ExitErr)
+	}
+	fa, okA := findFile(res.Files, pathA)
+	fb, okB := findFile(res.Files, pathB)
+	if !okA || !okB {
+		t.Fatalf("missing entries: A=%v B=%v files=%+v", okA, okB, res.Files)
+	}
+	if fa.Backup == "" || fb.Backup == "" {
+		t.Fatalf("missing backups: A=%q B=%q", fa.Backup, fb.Backup)
+	}
+	if fa.Backup == fb.Backup {
+		t.Fatalf("colliding backup names: both entries use %q", fa.Backup)
+	}
+	if b, _ := os.ReadFile(filepath.Join(backup, fa.Backup)); string(b) != "A original\n" {
+		t.Errorf("A backup = %q, want A original", b)
+	}
+	if b, _ := os.ReadFile(filepath.Join(backup, fb.Backup)); string(b) != "B original\n" {
+		t.Errorf("B backup = %q, want B original", b)
 	}
 }
 

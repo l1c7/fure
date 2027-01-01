@@ -1,11 +1,13 @@
 package paths
 
 import (
+	"fmt"
 	"os"
 	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 // EffectiveHome resolves the home directory fure should treat as "the
@@ -30,6 +32,18 @@ func EffectiveHome() string {
 func DataDir() string {
 	if v := os.Getenv("FURE_HOME"); v != "" {
 		return v
+	}
+	if os.Geteuid() == 0 {
+		// Root state must never live in the invoking user's home or follow
+		// user-controlled HOME/XDG_DATA_HOME: a manifest and backups owned
+		// by an unprivileged user would let that user drive root deletes,
+		// overwrites, chmod/chown and xattr changes through uninstall.
+		// Use the root account's own home (normally /root).
+		rootHome := "/root"
+		if u, err := user.LookupId("0"); err == nil && u.HomeDir != "" {
+			rootHome = u.HomeDir
+		}
+		return filepath.Join(rootHome, ".local", "share", "fure")
 	}
 	home := EffectiveHome()
 	base := os.Getenv("XDG_DATA_HOME")
@@ -118,8 +132,102 @@ func IsInvalidName(err error) bool {
 	return ok
 }
 
+// ValidateRootStore rejects a root-mode store that an unprivileged user
+// could tamper with. When euid is 0, the store directory (if it exists)
+// must be root-owned mode 0700, and every existing ancestor up to "/"
+// must be a root-owned, non-symlink directory that is not group/world
+// writable — otherwise the invoking user could swap or plant manifests
+// and backups that root later trusts.
+func ValidateRootStore() error {
+	if os.Geteuid() != 0 {
+		return nil
+	}
+	return validateRootOwnedChain(DataDir(), true)
+}
+
+func validateRootOwnedChain(dir string, requirePrivate bool) error {
+	dir = filepath.Clean(dir)
+	if !filepath.IsAbs(dir) {
+		return fmt.Errorf("root fure store %q must be an absolute path", dir)
+	}
+	p := dir
+	for {
+		fi, err := os.Lstat(p)
+		if err != nil {
+			if os.IsNotExist(err) {
+				if p == "/" {
+					return fmt.Errorf("root fure store %s: no existing ancestor directory", dir)
+				}
+				p = filepath.Dir(p)
+				continue
+			}
+			return fmt.Errorf("root fure store %s: %w", dir, err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("root fure store %s: path component %s is a symlink", dir, p)
+		}
+		if !fi.IsDir() {
+			return fmt.Errorf("root fure store %s: %s is not a directory", dir, p)
+		}
+		sys, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok {
+			return fmt.Errorf("root fure store %s: cannot determine owner of %s", dir, p)
+		}
+		if sys.Uid != 0 {
+			return fmt.Errorf("root fure store %s: %s is owned by uid %d, not root", dir, p, sys.Uid)
+		}
+		if fi.Mode().Perm()&0o022 != 0 {
+			return fmt.Errorf("root fure store %s: %s is group/world writable (mode %04o)", dir, p, fi.Mode().Perm())
+		}
+		if requirePrivate && p == dir && fi.Mode().Perm()&0o077 != 0 {
+			return fmt.Errorf("root fure store %s must not be accessible by group/others (mode %04o); chmod 0700 %s", dir, fi.Mode().Perm(), dir)
+		}
+		if p == "/" {
+			return nil
+		}
+		p = filepath.Dir(p)
+	}
+}
+
+func storeDirMode() os.FileMode {
+	if os.Geteuid() == 0 {
+		return 0o700
+	}
+	return 0o755
+}
+
+// EnsureDataDir creates (and re-validates) the fure data directory.
+func EnsureDataDir() error {
+	if err := ValidateRootStore(); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(DataDir(), storeDirMode()); err != nil {
+		return err
+	}
+	return ValidateRootStore()
+}
+
+// EnsurePackageDir creates and validates the per-package directory,
+// enforcing root-only permissions when running as root.
+func EnsurePackageDir(name string) (string, error) {
+	if err := ValidName(name); err != nil {
+		return "", err
+	}
+	if err := EnsureDataDir(); err != nil {
+		return "", err
+	}
+	dir := filepath.Join(DataDir(), "packages", name)
+	if err := os.MkdirAll(dir, storeDirMode()); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
 func EnsureLayout() error {
-	return os.MkdirAll(PackagesDir(), 0o755)
+	if err := EnsureDataDir(); err != nil {
+		return err
+	}
+	return os.MkdirAll(PackagesDir(), storeDirMode())
 }
 
 var blacklistPrefixes = []string{
