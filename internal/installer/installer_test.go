@@ -16,6 +16,7 @@ import (
 
 	"github.com/l1c7/fure/internal/manifest"
 	"github.com/l1c7/fure/internal/uninstaller"
+	"github.com/l1c7/fure/internal/util"
 )
 
 // skipWithoutStrace guards tests that need the real tracer.
@@ -888,5 +889,79 @@ PY
 	}
 	if _, err := syscall.Getxattr(target, "user.added", buf); err == nil {
 		t.Error("user.added should have been removed by restore")
+	}
+}
+
+func TestInstallRejectsInvalidAPIName(t *testing.T) {
+	script := filepath.Join(t.TempDir(), "install.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err := Install(Options{Name: "../../escape", File: script, Yes: true, Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}})
+	if err == nil || !strings.Contains(err.Error(), "invalid name") {
+		t.Fatalf("Install with invalid API name = %v, want invalid-name error", err)
+	}
+}
+
+func TestHasValidSigStatusOnlyDedicatedStatusStream(t *testing.T) {
+	if hasValidSigStatus("gpg: [GNUPG:] VALIDSIG spoof\n") {
+		t.Error("mid-line VALIDSIG must not count")
+	}
+	if !hasValidSigStatus("noise\n[GNUPG:] VALIDSIG abcdef\n") {
+		t.Error("real VALIDSIG line not recognised")
+	}
+}
+
+func TestCopyFileLocalRejectsOversizedAndSpecial(t *testing.T) {
+	dir := t.TempDir()
+	big := filepath.Join(dir, "big.sh")
+	f, err := os.Create(big)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(util.MaxScriptBytes + 1); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyFileLocal(big, filepath.Join(dir, "out.sh")); err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Fatalf("copyFileLocal oversized = %v, want too-large error", err)
+	}
+	if err := copyFileLocal(dir, filepath.Join(dir, "out2.sh")); err == nil {
+		t.Error("copyFileLocal accepted a directory")
+	}
+}
+
+func TestScriptUsesSudoRejectsSymlinkAndFIFO(t *testing.T) {
+	dir := t.TempDir()
+	victim := filepath.Join(dir, "victim")
+	if err := os.WriteFile(victim, []byte("sudo rm -rf /\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.sh")
+	if err := os.Symlink(victim, link); err != nil {
+		t.Fatal(err)
+	}
+	if uses, _ := scriptUsesSudo(link); uses {
+		t.Error("scriptUsesSudo followed a symlink")
+	}
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skipf("mkfifo unavailable: %v", err)
+	}
+	done := make(chan bool, 1)
+	go func() {
+		uses, _ := scriptUsesSudo(fifo)
+		done <- uses
+	}()
+	select {
+	case uses := <-done:
+		if uses {
+			t.Error("scriptUsesSudo treated a FIFO as a sudo script")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("scriptUsesSudo hung on a FIFO")
 	}
 }

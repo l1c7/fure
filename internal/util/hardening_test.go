@@ -4,7 +4,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestBackupFilenameCollisionFree(t *testing.T) {
@@ -70,5 +72,36 @@ func TestWriteFileAtomicDoesNotFollowPredictableTmp(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(victim); string(b) != "keep" {
 		t.Errorf("victim was overwritten through predictable tmp path: %q", b)
+	}
+}
+
+func TestReadFileLimitedRejectsSpecialAndOversized(t *testing.T) {
+	dir := t.TempDir()
+	big := filepath.Join(dir, "big")
+	if err := os.WriteFile(big, []byte("this is too long"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadFileLimited(big, 4); err == nil {
+		t.Error("oversized file accepted")
+	}
+	if _, err := ReadFileLimited(dir, 4); err == nil {
+		t.Error("directory accepted")
+	}
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skipf("mkfifo unavailable: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := ReadFileLimited(fifo, 4)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("FIFO accepted")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ReadFileLimited hung on a FIFO")
 	}
 }

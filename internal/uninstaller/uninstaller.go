@@ -18,7 +18,6 @@ import (
 
 	"github.com/l1c7/fure/internal/manifest"
 	"github.com/l1c7/fure/internal/paths"
-	"github.com/l1c7/fure/internal/tracker"
 	"github.com/l1c7/fure/internal/util"
 )
 
@@ -179,16 +178,11 @@ func Uninstall(opts Options) (*Report, error) {
 				rep.SkippedModified = append(rep.SkippedModified, f.Path)
 				continue
 			}
-			if f.BackupUnreliable {
-				rep.Errors = append(rep.Errors, fmt.Sprintf("restore %s: backup is unreliable or unavailable (pre-image lost, oversized, or unreadable)", f.Path))
-				rep.SkippedModified = append(rep.SkippedModified, f.Path)
-				continue
-			}
-			// Line-level revert path first: it works whether or not we
-			// have a whole-file backup. This matters both for normal
-			// installs (to preserve user edits above/below our block)
-			// AND for adopted entries (which have AddedLines but no
-			// backup — the pre-image is forever gone).
+			// Line-level revert first: it removes the exact lines the
+			// install appended without needing the whole-file backup.
+			// It is therefore still usable after `fure clean` pruned the
+			// backup (which marks BackupUnreliable to block the
+			// metadata-only and whole-file fallbacks below).
 			if len(f.AddedLines) > 0 {
 				if opts.DryRun {
 					rep.Restored = append(rep.Restored, f.Path)
@@ -197,19 +191,30 @@ func Uninstall(opts Options) (*Report, error) {
 				if ok, err := removeAppendedLines(f.Path, f.AddedLines); err == nil && ok {
 					// Mode/owner/xattrs still need to roll back — the install
 					// may have both appended AND chmod'd.
-					restoreMetadata(f, &rep.Errors)
-					rep.Restored = append(rep.Restored, f.Path)
+					if restoreMetadata(f, &rep.Errors) {
+						rep.Restored = append(rep.Restored, f.Path)
+					}
 					continue
 				}
 				// Line-level revert didn't apply (user reformatted the
-				// block). If we have a whole-file backup we'll try that
-				// next; otherwise the adopted entry has nothing more we
-				// can do, so report it and move on without a fatal.
+				// block). If we have a reliable whole-file backup we'll
+				// try that next; otherwise there is nothing more we can
+				// do, so report it and move on.
+				if f.BackupUnreliable {
+					rep.Errors = append(rep.Errors, fmt.Sprintf("restore %s: backup is unreliable or unavailable (pre-image lost, oversized, or unreadable)", f.Path))
+					rep.SkippedModified = append(rep.SkippedModified, f.Path)
+					continue
+				}
 				if f.Backup == "" {
 					rep.SkippedModified = append(rep.SkippedModified, f.Path)
 					fmt.Fprintf(opts.Stderr, "fure: %s: AddedLines block didn't match current content; leaving file untouched\n", f.Path)
 					continue
 				}
+			}
+			if f.BackupUnreliable {
+				rep.Errors = append(rep.Errors, fmt.Sprintf("restore %s: backup is unreliable or unavailable (pre-image lost, oversized, or unreadable)", f.Path))
+				rep.SkippedModified = append(rep.SkippedModified, f.Path)
+				continue
 			}
 			// Metadata-only change: no file backup, but we have mode/owner/
 			// xattrs to restore.
@@ -218,8 +223,9 @@ func Uninstall(opts Options) (*Report, error) {
 					rep.Restored = append(rep.Restored, f.Path)
 					continue
 				}
-				restoreMetadata(f, &rep.Errors)
-				rep.Restored = append(rep.Restored, f.Path)
+				if restoreMetadata(f, &rep.Errors) {
+					rep.Restored = append(rep.Restored, f.Path)
+				}
 				continue
 			}
 			if f.Backup == "" {
@@ -235,11 +241,12 @@ func Uninstall(opts Options) (*Report, error) {
 				rep.Errors = append(rep.Errors, fmt.Sprintf("restore %s: %v", f.Path, err))
 				continue
 			}
-			if err := tracker.CopyFile(src, f.Path); err != nil {
+			if err := copyFileSafe(src, f.Path, false); err != nil {
 				rep.Errors = append(rep.Errors, fmt.Sprintf("restore %s: %v", f.Path, err))
 			} else {
-				restoreMetadata(f, &rep.Errors)
-				rep.Restored = append(rep.Restored, f.Path)
+				if restoreMetadata(f, &rep.Errors) {
+					rep.Restored = append(rep.Restored, f.Path)
+				}
 			}
 		case manifest.Deleted:
 			if !opts.RestoreModified {
@@ -262,15 +269,12 @@ func Uninstall(opts Options) (*Report, error) {
 				rep.Errors = append(rep.Errors, fmt.Sprintf("resurrect %s: %v", f.Path, err))
 				continue
 			}
-			if err := os.MkdirAll(filepath.Dir(f.Path), 0o755); err != nil {
-				rep.Errors = append(rep.Errors, fmt.Sprintf("resurrect %s: %v", f.Path, err))
-				continue
-			}
-			if err := tracker.CopyFile(src, f.Path); err != nil {
+			if err := copyFileSafe(src, f.Path, true); err != nil {
 				rep.Errors = append(rep.Errors, fmt.Sprintf("resurrect %s: %v", f.Path, err))
 			} else {
-				restoreMetadata(f, &rep.Errors)
-				rep.Restored = append(rep.Restored, f.Path)
+				if restoreMetadata(f, &rep.Errors) {
+					rep.Restored = append(rep.Restored, f.Path)
+				}
 			}
 		}
 	}
@@ -290,11 +294,12 @@ func Uninstall(opts Options) (*Report, error) {
 			rep.PrunedDirs = append(rep.PrunedDirs, d)
 			continue
 		}
-		if err := os.Remove(d); err != nil {
+		if err := removeDir(d); err != nil {
 			if os.IsNotExist(err) {
 				continue
 			}
-			if strings.Contains(err.Error(), "not empty") || strings.Contains(err.Error(), "directory not empty") {
+			if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) ||
+				strings.Contains(err.Error(), "not empty") || strings.Contains(err.Error(), "directory not empty") {
 				rep.DirsKept = append(rep.DirsKept, d)
 				continue
 			}
@@ -535,7 +540,9 @@ func safeBackupPath(pkgName, backup string) (string, error) {
 // restoreMetadata applies mode + owner + xattrs recorded on the manifest
 // entry back onto f.Path. Each sub-step errors independently so a chmod
 // failure doesn't stop an xattr restore. Errors are appended to errs.
-func restoreMetadata(f manifest.File, errs *[]string) {
+// Returns true when no new errors were recorded.
+func restoreMetadata(f manifest.File, errs *[]string) bool {
+	before := len(*errs)
 	// hasRealPreMode guards every metadata branch below. A string
 	// that parses to octal 0 ("", "0", "00", "0o0", …) means "the
 	// recorded pre-image carries no useful mode info" — most often
@@ -548,33 +555,55 @@ func restoreMetadata(f manifest.File, errs *[]string) {
 	// pre_mode:"00" on the manifest, and uninstall --restore-
 	// modified chmod'd them all to 000 (and stripped every xattr).
 	hasRealPreMode := f.PreMode != "" && !isZeroMode(f.PreMode)
-	if hasRealPreMode {
-		if err := chmodFromString(f.Path, f.PreMode); err != nil {
-			*errs = append(*errs, fmt.Sprintf("restore mode %s: %v", f.Path, err))
-		}
+	if !hasRealPreMode {
+		return len(*errs) == before
+	}
+
+	// Resolve the parent through pinned O_PATH directory fds (no symlink
+	// traversal), then pin the final inode itself with O_PATH|O_NOFOLLOW.
+	// Metadata ops run on /proc/self/fd/<pinnedFD>, so a user replacing the
+	// path or an ancestor with a symlink can neither redirect chmod/chown/
+	// xattr at a victim nor race the operation onto a different inode.
+	parent, err := openSafeParent(f.Path, false)
+	if err != nil {
+		*errs = append(*errs, fmt.Sprintf("restore metadata %s: %v", f.Path, err))
+		return false
+	}
+	defer parent.Close()
+	fd, st, err := parent.openFinalPinned()
+	if err != nil {
+		*errs = append(*errs, fmt.Sprintf("restore metadata %s: %v", f.Path, err))
+		return false
+	}
+	defer syscall.Close(fd)
+	if st.Mode&syscall.S_IFMT == syscall.S_IFLNK {
+		*errs = append(*errs, fmt.Sprintf("restore metadata %s: refusing to operate on a symlink", f.Path))
+		return false
+	}
+	pinned := "/proc/self/fd/" + strconv.Itoa(fd)
+
+	if err := chmodFromString(pinned, f.PreMode); err != nil {
+		*errs = append(*errs, fmt.Sprintf("restore mode %s: %v", f.Path, err))
 	}
 	// Only chown if we have a usable non-zero uid/gid. 0,0 is ambiguous —
 	// could be "unset" or "really root" — and we almost always run as the
 	// owner anyway, so changing to 0 silently would be the wrong move.
 	// root can restore any owner; a non-root user can still restore the
-	// group of a file they own (e.g. undoing `chgrp`), so attempt Lchown
+	// group of a file they own (e.g. undoing `chgrp`), so attempt chown
 	// when the recorded pre-image owner is the invoking user.
-	if hasRealPreMode && (f.PreUID != 0 || f.PreGID != 0) {
+	if f.PreUID != 0 || f.PreGID != 0 {
 		if os.Geteuid() == 0 || f.PreUID == os.Geteuid() {
-			if err := os.Lchown(f.Path, f.PreUID, f.PreGID); err != nil {
+			if err := os.Chown(pinned, f.PreUID, f.PreGID); err != nil {
 				*errs = append(*errs, fmt.Sprintf("restore owner %s: %v", f.Path, err))
 			}
 		}
 	}
-	// Reconcile xattrs only when we actually have a baseline. Without
-	// hasRealPreMode a Reconcile(..., nil) would strip every xattr on
-	// the file unconditionally — which was the second half of the
-	// chmod-to-000 regression.
-	if hasRealPreMode {
-		if err := util.ReconcileXattrs(f.Path, f.PreXattrs); err != nil {
-			*errs = append(*errs, fmt.Sprintf("restore xattrs %s: %v", f.Path, err))
-		}
+	// Reconcile xattrs only when we actually have a baseline (guarded
+	// above by hasRealPreMode).
+	if err := util.ReconcileXattrs(pinned, f.PreXattrs); err != nil {
+		*errs = append(*errs, fmt.Sprintf("restore xattrs %s: %v", f.Path, err))
 	}
+	return len(*errs) == before
 }
 
 // isZeroMode reports whether a recorded PreMode string represents
@@ -740,11 +769,12 @@ func runCmd(name string, args ...string) error {
 // removeAppendedLines' two accepted forms (with and without a trailing
 // newline on the final line).
 func currentContainsAddedLines(path string, added []string) bool {
-	st, err := os.Lstat(path)
-	if err != nil || st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+	p, err := openSafeParent(path, false)
+	if err != nil {
 		return false
 	}
-	data, err := os.ReadFile(path)
+	defer p.Close()
+	data, err := readPinnedRegular(p, maxInPlaceEditBytes)
 	if err != nil {
 		return false
 	}
@@ -762,26 +792,44 @@ func findAddedBlock(content string, added []string) int {
 	return strings.Index(content, without)
 }
 
+const maxInPlaceEditBytes int64 = 16 << 20
+
 // removeAppendedLines removes the exact block of appended lines from path,
 // wherever it appears (install appended at the tail, but the user may have
 // added more content afterwards — we still strip only our own additions).
 // Returns (true, nil) on success, (false, nil) if the block isn't found
 // verbatim (user reformatted it; fall back to whole-file restore).
 func removeAppendedLines(path string, added []string) (bool, error) {
-	st, err := os.Lstat(path)
+	// Walk the parent without following symlinks, then open the final
+	// component with O_NOFOLLOW. This closes both the "swap file for a
+	// symlink to /etc/shadow" and "swap a parent dir for a symlink" races.
+	parent, err := openSafeParent(path, false)
 	if err != nil {
 		return false, err
 	}
-	// Refuse to read/write through a symlink: a user can replace a tracked
-	// dotfile with a link to a root-owned file and rely on a root uninstall
-	// to rewrite the link target. The backup-restore path uses rename and
-	// is already safe; this in-place path must be too.
-	if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+	defer parent.Close()
+	fd, err := syscall.Openat(parent.fd, parent.base, syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
+	if !st.Mode().IsRegular() {
 		return false, fmt.Errorf("not a regular file")
 	}
-	data, err := os.ReadFile(path)
+	if st.Size() > maxInPlaceEditBytes {
+		return false, fmt.Errorf("file too large")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxInPlaceEditBytes+1))
 	if err != nil {
 		return false, err
+	}
+	if int64(len(data)) > maxInPlaceEditBytes {
+		return false, fmt.Errorf("file too large")
 	}
 	content := string(data)
 	// Prefer the newline-terminated form so the preceding line's newline
@@ -792,16 +840,13 @@ func removeAppendedLines(path string, added []string) (bool, error) {
 			continue
 		}
 		trimmed := content[:i] + content[i+len(block):]
-		f, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NOFOLLOW, 0)
-		if err != nil {
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
 			return false, err
 		}
 		if err := f.Truncate(0); err != nil {
-			f.Close()
 			return false, err
 		}
 		if _, err := f.Write([]byte(trimmed)); err != nil {
-			f.Close()
 			return false, err
 		}
 		if err := f.Close(); err != nil {
@@ -810,18 +855,4 @@ func removeAppendedLines(path string, added []string) (bool, error) {
 		return true, nil
 	}
 	return false, nil
-}
-
-func removeFile(path string) error {
-	st, err := os.Lstat(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-	if st.IsDir() {
-		return os.Remove(path)
-	}
-	return os.Remove(path)
 }

@@ -3,6 +3,7 @@ package util
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -10,6 +11,11 @@ import (
 	"strings"
 	"syscall"
 )
+
+// MaxScriptBytes caps the size of a fetched install script. It is a disk
+// and memory DoS guard, not a functional limit — 64 MiB is far beyond any
+// real curl|bash installer.
+const MaxScriptBytes int64 = 64 << 20
 
 // UnixMode returns an os.FileMode's permission and special bits in
 // traditional Unix octal layout (04000 setuid, 02000 setgid, 01000
@@ -62,6 +68,37 @@ func CreateTempSibling(dst string, perm os.FileMode) (*os.File, string, error) {
 		return nil, "", err
 	}
 	return f, name, nil
+}
+
+// ReadFileLimited reads at most limit bytes from a regular file. It
+// follows a final symlink (callers pass user-selected script paths) but
+// opens O_NONBLOCK and checks the opened inode, so a FIFO or device at
+// the path cannot hang or stream forever. Directories and oversized
+// files are rejected.
+func ReadFileLimited(path string, limit int64) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s: not a regular file", path)
+	}
+	if st.Size() > limit {
+		return nil, fmt.Errorf("%s: file too large (max %d bytes)", path, limit)
+	}
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, fmt.Errorf("%s: file too large (max %d bytes)", path, limit)
+	}
+	return b, nil
 }
 
 // WriteFileAtomic writes data to path via a unique sibling temp file

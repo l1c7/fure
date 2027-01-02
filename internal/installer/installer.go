@@ -73,6 +73,11 @@ func Install(opts Options) error {
 	if opts.Name == "" {
 		return errors.New("install: name is required")
 	}
+	// Validate here too, not just in the CLI: callers of the API may pass
+	// an arbitrary string, and paths.PackageDir panics on invalid names.
+	if err := paths.ValidName(opts.Name); err != nil {
+		return fmt.Errorf("install: %w", err)
+	}
 	// Install sets up a cancellable context on SIGINT/SIGTERM. Ctrl-C
 	// propagates through tracker.Run (which kills the install's process
 	// group), Install returns, and our deferred pkgDir cleanup fires —
@@ -187,10 +192,14 @@ func Install(opts Options) error {
 			fmt.Fprintf(opts.Stdout, "fure: lockfile %s pins %q to %s\n", opts.LockPath, opts.Name, entry.ScriptSHA256)
 		}
 	}
-	if expected != "" && scriptHash != "" &&
-		!strings.EqualFold(scriptHash, expected) {
-		return fmt.Errorf("script hash mismatch: got %s, expected %s",
-			scriptHash, expected)
+	if expected != "" {
+		if scriptHash == "" {
+			return fmt.Errorf("cannot verify expected script hash: script could not be hashed")
+		}
+		if !strings.EqualFold(scriptHash, expected) {
+			return fmt.Errorf("script hash mismatch: got %s, expected %s",
+				scriptHash, expected)
+		}
 	}
 
 	// Detached GPG signature verification. If --sig points at a file or a
@@ -638,6 +647,9 @@ func fetch(url, dst string) error {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("http %s", resp.Status)
 	}
+	if resp.ContentLength > util.MaxScriptBytes {
+		return fmt.Errorf("script too large: server declared %d bytes (max %d)", resp.ContentLength, util.MaxScriptBytes)
+	}
 	f, tmp, err := util.CreateTempSibling(dst, 0o755)
 	if err != nil {
 		return err
@@ -649,13 +661,16 @@ func fetch(url, dst string) error {
 			_ = os.Remove(tmp)
 		}
 	}()
-	n, err := io.Copy(f, resp.Body)
+	n, err := io.Copy(f, io.LimitReader(resp.Body, util.MaxScriptBytes+1))
 	closeErr := f.Close()
 	if err != nil {
 		return fmt.Errorf("read body: %w", err)
 	}
 	if closeErr != nil {
 		return fmt.Errorf("close tmp: %w", closeErr)
+	}
+	if n > util.MaxScriptBytes {
+		return fmt.Errorf("script too large (max %d bytes)", util.MaxScriptBytes)
 	}
 	// Content-Length check: if the server declared a size, enforce it.
 	// resp.ContentLength is -1 when unknown (chunked encoding) — we don't
@@ -689,18 +704,40 @@ func SetUserAgent(v string) {
 }
 
 func copyFileLocal(src, dst string) error {
-	in, err := os.Open(src)
+	// O_NONBLOCK keeps a FIFO at src from hanging before Stat can reject
+	// it as non-regular. Cap the copy so a huge local script cannot fill
+	// the store (fetched scripts use the same 64 MiB ceiling).
+	in, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o755)
+	st, err := in.Stat()
 	if err != nil {
 		return err
 	}
-	defer out.Close()
-	_, err = io.Copy(out, in)
-	return err
+	if !st.Mode().IsRegular() {
+		return fmt.Errorf("%s: not a regular file", src)
+	}
+	if st.Size() > util.MaxScriptBytes {
+		return fmt.Errorf("%s: file too large (max %d bytes)", src, util.MaxScriptBytes)
+	}
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o755)
+	if err != nil {
+		return err
+	}
+	n, copyErr := io.Copy(out, io.LimitReader(in, util.MaxScriptBytes+1))
+	closeErr := out.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if n > util.MaxScriptBytes {
+		return fmt.Errorf("%s: file too large (max %d bytes)", src, util.MaxScriptBytes)
+	}
+	return nil
 }
 
 func review(scriptPath string, w io.Writer) error {
@@ -709,7 +746,7 @@ func review(scriptPath string, w io.Writer) error {
 		pager = "less"
 	}
 	if _, err := exec.LookPath(pager); err != nil {
-		b, err := os.ReadFile(scriptPath)
+		b, err := readRegularFileLimited(scriptPath, util.MaxScriptBytes)
 		if err != nil {
 			return err
 		}
@@ -740,23 +777,35 @@ func verifyGPG(scriptPath, sigPath, keyring string, out io.Writer) error {
 	}
 	args = append(args, "--verify", sigPath, scriptPath)
 	cmd := exec.Command("gpg", args...)
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
+	var status, stderr bytes.Buffer
+	cmd.Stdout = &status
+	cmd.Stderr = &stderr
 	err := cmd.Run()
-	// Always surface gpg's own output — "Good signature from ..." is
-	// trust-relevant information the user should see even on success.
-	fmt.Fprintln(out, strings.TrimRight(buf.String(), "\n"))
+	// Always surface gpg's human-readable diagnostics — "Good signature
+	// from ..." is trust-relevant information the user should see even
+	// on success. Machine status is kept separate so untrusted text on
+	// stderr can never spoof a [GNUPG:] VALIDSIG line.
+	fmt.Fprintln(out, strings.TrimRight(stderr.String(), "\n"))
 	if err != nil {
 		return fmt.Errorf("signature did not verify")
 	}
 	// Belt-and-braces: look for the machine-readable VALIDSIG status
-	// before accepting. gpg --verify can exit 0 for a key with unknown
-	// trust in some old builds; VALIDSIG is only emitted on a real match.
-	if !strings.Contains(buf.String(), "[GNUPG:] VALIDSIG") {
+	// before accepting. Parse only the dedicated --status-fd stream.
+	if !hasValidSigStatus(status.String()) {
 		return fmt.Errorf("no VALIDSIG status from gpg")
 	}
 	return nil
+}
+
+// hasValidSigStatus reports whether the gpg status stream contains a
+// VALIDSIG status line emitted for a real signature match.
+func hasValidSigStatus(status string) bool {
+	for _, line := range strings.Split(status, "\n") {
+		if strings.HasPrefix(line, "[GNUPG:] VALIDSIG ") {
+			return true
+		}
+	}
+	return false
 }
 
 // uploadAndWait posts the install script to VT, polls until the analysis
@@ -792,7 +841,9 @@ var sudoRE = regexp.MustCompile(`\b(sudo|doas|pkexec)\b`)
 // if any of those tokens appear outside a leading-#-comment line. Returns
 // false on any read error — fure will just proceed without the sudo gate.
 func scriptUsesSudo(scriptPath string) (bool, string) {
-	b, err := os.ReadFile(scriptPath)
+	// Staged scripts are capped at MaxScriptBytes; read with the same
+	// bounded, no-follow helper so a swapped special file cannot hang.
+	b, err := readRegularFileLimited(scriptPath, util.MaxScriptBytes)
 	if err != nil {
 		return false, ""
 	}
@@ -876,11 +927,11 @@ func annotateAddedLines(m *manifest.Manifest, backupDir string) {
 			continue
 		}
 		backupPath := filepath.Join(backupDir, f.Backup)
-		pre, err := os.ReadFile(backupPath)
+		pre, err := readRegularFileLimited(backupPath, maxAddedLinesFileBytes)
 		if err != nil {
 			continue
 		}
-		post, err := os.ReadFile(f.Path)
+		post, err := readRegularFileLimited(f.Path, maxAddedLinesFileBytes)
 		if err != nil {
 			continue
 		}
@@ -892,6 +943,44 @@ func annotateAddedLines(m *manifest.Manifest, backupDir string) {
 			f.AddedLines = added
 		}
 	}
+}
+
+const maxAddedLinesFileBytes int64 = 16 << 20
+
+// readRegularFileLimited reads a regular file without following a final
+// symlink and refuses FIFOs/devices and oversized files, so a hostile or
+// accidental special file at a tracked path cannot hang or OOM fure.
+func readRegularFileLimited(path string, limit int64) ([]byte, error) {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s: not a regular file", path)
+	}
+	if st.Size() > limit {
+		return nil, fmt.Errorf("%s: file too large", path)
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st2, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !st2.Mode().IsRegular() || st2.Size() > limit {
+		return nil, fmt.Errorf("%s: not a bounded regular file", path)
+	}
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, fmt.Errorf("%s: file too large", path)
+	}
+	return b, nil
 }
 
 // appendedLines returns the suffix of `post` beyond `pre` when post is

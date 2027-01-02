@@ -102,3 +102,45 @@ func itoa(n int) string {
 	}
 	return string(buf[i:])
 }
+
+// TestDryRunHostReportNotExposedToScript checks that the sandbox never
+// gets a writable bind of the host report directory: a script that plants
+// symlinks under /out cannot make the host follow them or leak a host file.
+func TestDryRunHostReportNotExposedToScript(t *testing.T) {
+	requireDryRunBwrap(t)
+	dir := t.TempDir()
+	victim := filepath.Join(dir, "victim")
+	if err := os.WriteFile(victim, []byte("TOP_SECRET_HOST_DATA"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(dir, "install.sh")
+	body := "#!/bin/bash\n" +
+		"mkdir -p /out\n" +
+		"ln -sf '" + victim + "' /out/touched\n" +
+		"ln -sf '" + victim + "' /out/stderr.log\n" +
+		"ln -sf '" + victim + "' /out/rc\n" +
+		"echo HELLO_FROM_DRYRUN_STDERR >&2\n" +
+		"echo made > /tmp/dryrun-created-file\n" +
+		"exit 0\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out := captureStdout(t, func() error {
+		return cmdDryRunImpl([]string{"symlinkcheck", "--from", script, "--timeout", "15s"})
+	})
+	if strings.Contains(out, "TOP_SECRET_HOST_DATA") {
+		t.Fatalf("host file content leaked through report symlink:\n%s", out)
+	}
+	if !strings.Contains(out, "HELLO_FROM_DRYRUN_STDERR") {
+		t.Errorf("wrapper did not relay script stderr:\n%s", out)
+	}
+	if !strings.Contains(out, "script rc 0") {
+		t.Errorf("dryrun did not report rc 0:\n%s", out)
+	}
+	if !strings.Contains(out, "dryrun-created-file") {
+		t.Errorf("dryrun did not report created file:\n%s", out)
+	}
+	if b, err := os.ReadFile(victim); err != nil || string(b) != "TOP_SECRET_HOST_DATA" {
+		t.Fatalf("host victim changed: %q err=%v", b, err)
+	}
+}

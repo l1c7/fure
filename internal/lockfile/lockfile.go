@@ -13,6 +13,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/l1c7/fure/internal/util"
 )
 
 const CurrentVersion = 1
@@ -63,7 +65,9 @@ func (l *Lock) Save(path string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(b, '\n'), 0o644)
+	// Atomic write via a uniquely-named sibling temp file: never truncates
+	// a pre-planted symlink at path and never leaves a half-written lock.
+	return util.WriteFileAtomic(path, append(b, '\n'), 0o644)
 }
 
 // Get returns the pinned entry for a name. The second return is false

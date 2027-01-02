@@ -168,3 +168,74 @@ func TestInstallNonzeroScriptReturnsErrorPreservingSandbox(t *testing.T) {
 		t.Errorf("metadata InstallRC = %d, want 7", md.InstallRC)
 	}
 }
+
+func TestValidateNetRejectsUnknownPolicy(t *testing.T) {
+	for _, bad := range []string{"non", "isolated", "NONE", "share "} {
+		if err := validateNet(bad); err == nil {
+			t.Errorf("validateNet(%q) = nil, want error", bad)
+		}
+	}
+	for _, good := range []string{"", "none", "share"} {
+		if err := validateNet(good); err != nil {
+			t.Errorf("validateNet(%q) = %v", good, err)
+		}
+	}
+}
+
+func TestRunRejectsInvalidStoredNetPolicy(t *testing.T) {
+	withTempFureHome(t)
+	name := "badnet"
+	if err := os.MkdirAll(paths.SandboxDir(name), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveMetadata(name, Metadata{
+		Name: name, InstalledAt: time.Now().UTC(), NetDefault: "non",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// A fake bwrap lets Run get past LookPath; it must fail at net-policy
+	// validation before exec'ing anything.
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "bwrap"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	err := Run(RunOpts{Name: name, Entry: "/bin/true"})
+	if err == nil || !strings.Contains(err.Error(), "invalid --net policy") {
+		t.Fatalf("Run with invalid stored net = %v, want net policy error", err)
+	}
+}
+
+func TestSaveMetadataReplacesSymlinkAtomically(t *testing.T) {
+	withTempFureHome(t)
+	name := "atomicmd"
+	if err := os.MkdirAll(paths.SandboxDir(name), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	victim := filepath.Join(t.TempDir(), "victim")
+	if err := os.WriteFile(victim, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mdPath := filepath.Join(paths.SandboxDir(name), "fure.json")
+	if err := os.Symlink(victim, mdPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveMetadata(name, Metadata{
+		Name: name, InstalledAt: time.Now().UTC(), NetDefault: "none",
+	}); err != nil {
+		t.Fatalf("saveMetadata: %v", err)
+	}
+	if b, err := os.ReadFile(victim); err != nil || string(b) != "secret" {
+		t.Fatalf("saveMetadata followed symlink and clobbered victim: %q, %v", b, err)
+	}
+	st, err := os.Lstat(mdPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+		t.Fatalf("metadata path is not a regular file after atomic save: %v", st.Mode())
+	}
+	if _, err := loadMetadata(name); err != nil {
+		t.Fatalf("loadMetadata after save: %v", err)
+	}
+}

@@ -180,6 +180,9 @@ func (d Daemon) Alive() bool {
 // a manifest can't point restore/resurrect at arbitrary files or traverse
 // out of the package backup directory.
 func (m *Manifest) Validate() error {
+	if err := paths.ValidName(m.Name); err != nil {
+		return fmt.Errorf("manifest: invalid package name: %w", err)
+	}
 	store := filepath.Clean(paths.DataDir())
 	for i, f := range m.Files {
 		if f.Path == "" || f.Path == "/" || !filepath.IsAbs(f.Path) ||
@@ -187,8 +190,13 @@ func (m *Manifest) Validate() error {
 			return fmt.Errorf("manifest %q: invalid file path %q at entry %d", m.Name, f.Path, i)
 		}
 		if store != "/" {
-			if f.Path == store || strings.HasPrefix(f.Path, store+string(os.PathSeparator)) {
-				return fmt.Errorf("manifest %q: entry %d targets fure's own store (%s)", m.Name, i, f.Path)
+			// Reject both paths inside the store and ancestors of it: a
+			// forged entry targeting /root/.local/share could chmod or
+			// delete an ancestor that the root-store safety checks rely on.
+			if f.Path == store ||
+				strings.HasPrefix(f.Path, store+string(os.PathSeparator)) ||
+				strings.HasPrefix(store, f.Path+string(os.PathSeparator)) {
+				return fmt.Errorf("manifest %q: entry %d targets or contains fure's own store (%s)", m.Name, i, f.Path)
 			}
 		}
 		switch f.Op {
@@ -239,6 +247,9 @@ func Load(name string) (*Manifest, error) {
 	}
 	if err := m.Validate(); err != nil {
 		return nil, err
+	}
+	if m.Name != name {
+		return nil, fmt.Errorf("manifest %s: embedded name %q does not match package directory", name, m.Name)
 	}
 	return &m, nil
 }

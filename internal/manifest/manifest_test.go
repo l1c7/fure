@@ -99,6 +99,7 @@ func TestValidateRejectsUnsafeEntries(t *testing.T) {
 		{"empty path", File{Path: "", Op: Created}},
 		{"NUL path", File{Path: "/etc/pass\x00wd", Op: Created}},
 		{"store path", File{Path: filepath.Join(store, "packages", "x"), Op: Created}},
+		{"store ancestor", File{Path: filepath.Dir(store), Op: Created}},
 		{"bad op", File{Path: "/opt/x", Op: "BOGUS"}},
 		{"backup traversal", File{Path: "/opt/x", Op: Modified, Backup: "../victim"}},
 		{"backup subdir", File{Path: "/opt/x", Op: Modified, Backup: "sub/victim"}},
@@ -109,6 +110,10 @@ func TestValidateRejectsUnsafeEntries(t *testing.T) {
 		if err := m.Validate(); err == nil {
 			t.Errorf("%s: Validate accepted unsafe entry %+v", tc.name, tc.f)
 		}
+	}
+	badName := &Manifest{Name: "../escape", Files: []File{{Path: "/opt/demo/bin/demo", Op: Created}}}
+	if err := badName.Validate(); err == nil {
+		t.Error("Validate accepted invalid manifest name")
 	}
 	good := &Manifest{Name: "demo", Files: []File{
 		{Path: "/opt/demo/bin/demo", Op: Created},
@@ -135,6 +140,23 @@ func TestLoadRejectsForgedManifest(t *testing.T) {
 	}
 	if _, err := Load("forged"); err == nil {
 		t.Fatal("Load accepted forged manifest with traversal backup")
+	}
+}
+
+func TestLoadRejectsEmbeddedNameMismatch(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("FURE_HOME", dir)
+	pkgDir := filepath.Join(dir, "packages", "alias")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	other := &Manifest{Name: "other", Files: []File{{Path: "/opt/x", Op: Created}}}
+	b, _ := json.Marshal(other)
+	if err := os.WriteFile(filepath.Join(pkgDir, "manifest.json"), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load("alias"); err == nil {
+		t.Fatal("Load accepted a manifest whose embedded name differs from its directory")
 	}
 }
 

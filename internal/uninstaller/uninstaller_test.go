@@ -707,3 +707,187 @@ func TestUninstallJSONReportsTrackingIncomplete(t *testing.T) {
 		t.Errorf("JSON output missing tracking_incomplete=true: %s", out.String())
 	}
 }
+
+func TestRestoreMetadataRefusesFinalSymlink(t *testing.T) {
+	dir := t.TempDir()
+	victim := filepath.Join(dir, "victim")
+	if err := os.WriteFile(victim, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(victim, link); err != nil {
+		t.Fatal(err)
+	}
+	var errs []string
+	if restoreMetadata(manifest.File{Path: link, PreMode: "0777"}, &errs); len(errs) == 0 {
+		t.Fatal("restoreMetadata followed a symlink; expected refusal")
+	}
+	st, err := os.Stat(victim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0o600 {
+		t.Fatalf("victim mode changed through symlink: %o", st.Mode().Perm())
+	}
+}
+
+func TestUninstallRejectsSymlinkedAncestorOnDelete(t *testing.T) {
+	setupTempHome(t)
+	sandbox := t.TempDir()
+	victimDir := filepath.Join(t.TempDir(), "victim")
+	if err := os.MkdirAll(victimDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	victim := filepath.Join(victimDir, "secret")
+	linkDir := filepath.Join(sandbox, "linkdir")
+	if err := os.Symlink(victimDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	newPkg(t, "symparent", []manifest.File{{
+		Path: filepath.Join(linkDir, "secret"), Op: manifest.Created,
+	}})
+	// newPkg writes Created fixtures through the path; establish the
+	// victim content after fixture setup so we test Uninstall itself.
+	if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	rep, err := Uninstall(Options{Name: "symparent", Stdout: &out, Stderr: &errBuf})
+	if err != nil {
+		t.Fatalf("Uninstall: %v", err)
+	}
+	if len(rep.Errors) == 0 {
+		t.Fatal("uninstall traversed a symlinked ancestor; expected error")
+	}
+	if b, err := os.ReadFile(victim); err != nil || string(b) != "keep" {
+		t.Fatalf("victim deleted through symlinked parent: content=%q err=%v", b, err)
+	}
+}
+
+func TestUninstallRejectsSymlinkedAncestorOnResurrect(t *testing.T) {
+	setupTempHome(t)
+	sandbox := t.TempDir()
+	victimDir := filepath.Join(t.TempDir(), "victim")
+	if err := os.MkdirAll(victimDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(sandbox, "linkdir")
+	if err := os.Symlink(victimDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	backupsDir := manifest.BackupDir("symres")
+	if err := os.MkdirAll(backupsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(backupsDir, "b"), []byte("payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := &manifest.Manifest{Name: "symres", InstalledAt: time.Now().UTC(), Files: []manifest.File{{
+		Path: filepath.Join(linkDir, "planted"), Op: manifest.Deleted, Backup: "b",
+	}}}
+	if err := m.Write(); err != nil {
+		t.Fatal(err)
+	}
+	idx, _ := manifest.LoadIndex()
+	idx.Upsert(m)
+	_ = idx.Save()
+
+	var out, errBuf bytes.Buffer
+	rep, err := Uninstall(Options{Name: "symres", RestoreModified: true, Stdout: &out, Stderr: &errBuf})
+	if err != nil {
+		t.Fatalf("Uninstall: %v", err)
+	}
+	if len(rep.Errors) == 0 {
+		t.Fatal("resurrect traversed a symlinked ancestor; expected error")
+	}
+	if _, err := os.Stat(filepath.Join(victimDir, "planted")); !os.IsNotExist(err) {
+		t.Fatalf("file planted through symlinked parent: err=%v", err)
+	}
+}
+
+func TestUninstallRefusesMetadataOnlySymlinkTarget(t *testing.T) {
+	setupTempHome(t)
+	sandbox := t.TempDir()
+	victim := filepath.Join(sandbox, "victim")
+	if err := os.WriteFile(victim, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(sandbox, "rc")
+	if err := os.Symlink(victim, link); err != nil {
+		t.Fatal(err)
+	}
+	newPkg(t, "symmeta", []manifest.File{{
+		Path: link, Op: manifest.Modified, PreMode: "0777",
+	}})
+	var out, errBuf bytes.Buffer
+	rep, err := Uninstall(Options{Name: "symmeta", RestoreModified: true, Force: true, Stdout: &out, Stderr: &errBuf})
+	if err != nil {
+		t.Fatalf("Uninstall: %v", err)
+	}
+	if len(rep.Errors) == 0 {
+		t.Fatal("expected error refusing metadata restore through symlink")
+	}
+	if len(rep.Restored) != 0 {
+		t.Fatalf("symlink target reported restored: %v", rep.Restored)
+	}
+	st, err := os.Stat(victim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0o600 {
+		t.Fatalf("victim mode changed through symlink: %o", st.Mode().Perm())
+	}
+}
+
+func TestUninstallAddedLinesWorksWhenBackupPruned(t *testing.T) {
+	setupTempHome(t)
+	sandbox := t.TempDir()
+	rc := filepath.Join(sandbox, ".bashrc")
+	base := "# user\n"
+	block := "export PATH=\"$HOME/.demo/bin:$PATH\""
+	if err := os.WriteFile(rc, []byte(base+block+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	newPkg(t, "pruned", []manifest.File{{
+		Path: rc, Op: manifest.Modified,
+		AddedLines:       []string{block},
+		BackupUnreliable: true, // what cmdClean now sets after removing the backup
+	}})
+	var out, errBuf bytes.Buffer
+	rep, err := Uninstall(Options{Name: "pruned", RestoreModified: true, Stdout: &out, Stderr: &errBuf})
+	if err != nil {
+		t.Fatalf("Uninstall: %v", err)
+	}
+	if len(rep.Errors) != 0 || len(rep.Restored) != 1 {
+		t.Fatalf("line-level revert should still work after backup prune: restored=%v errors=%v", rep.Restored, rep.Errors)
+	}
+	if b, _ := os.ReadFile(rc); string(b) != base {
+		t.Fatalf("appended lines not removed: %q", b)
+	}
+}
+
+func TestUninstallRefusesMetadataFallbackWhenBackupPruned(t *testing.T) {
+	setupTempHome(t)
+	sandbox := t.TempDir()
+	rc := filepath.Join(sandbox, ".bashrc")
+	if err := os.WriteFile(rc, []byte("current"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	newPkg(t, "prunedmeta", []manifest.File{{
+		Path: rc, Op: manifest.Modified, PreMode: "0644",
+		BackupUnreliable: true,
+	}})
+	var out, errBuf bytes.Buffer
+	rep, err := Uninstall(Options{Name: "prunedmeta", RestoreModified: true, Force: true, Stdout: &out, Stderr: &errBuf})
+	if err != nil {
+		t.Fatalf("Uninstall: %v", err)
+	}
+	if len(rep.Errors) == 0 || len(rep.Restored) != 0 {
+		t.Fatalf("expected refusal, got restored=%v errors=%v", rep.Restored, rep.Errors)
+	}
+	st, _ := os.Stat(rc)
+	if st.Mode().Perm() != 0o600 {
+		t.Fatalf("mode changed via metadata fallback: %o", st.Mode().Perm())
+	}
+}

@@ -73,7 +73,7 @@ func cmdDryRunImpl(args []string) error {
 			return fmt.Errorf("fetch %s: %w", url, err)
 		}
 	} else {
-		data, err := os.ReadFile(*from)
+		data, err := util.ReadFileLimited(*from, util.MaxScriptBytes)
 		if err != nil {
 			return err
 		}
@@ -99,18 +99,23 @@ func cmdDryRunImpl(args []string) error {
 	// because the tmpfs starts empty — any file in it after the script
 	// runs is a change the real filesystem would have seen.
 
-	// Output dir the sandbox writes a report into.
-	reportDir := filepath.Join(sandbox, "report")
-	if err := os.MkdirAll(reportDir, 0o755); err != nil {
+	// The sandboxed script must never share a writable host directory with
+	// the wrapper: a malicious script could plant symlinks there that the
+	// host later follows. Instead the wrapper streams its report to a host
+	// file descriptor opened by us; the host staging directory is hidden
+	// behind bwrap's tmpfs /tmp and never bind-mounted into the sandbox.
+	reportPath := filepath.Join(sandbox, "report.log")
+	reportFile, err := os.OpenFile(reportPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
 		return err
 	}
+	defer reportFile.Close()
 
 	// Build the bwrap command. We give the sandbox:
 	//   - real /usr, /bin, /lib*, /etc read-only (so most tools work)
 	//   - tmpfs over /home, /root, /tmp, /var, /opt, /usr/local, /srv
 	//     (these are the writable roots we want to isolate)
 	//   - the staged script bind-mounted at /tmp/install.sh
-	//   - the report dir bind-mounted at /out (writable)
 	//   - PID namespace, no net, no uid mapping
 	wrap := []string{
 		"--die-with-parent",
@@ -135,29 +140,32 @@ func cmdDryRunImpl(args []string) error {
 		"--tmpfs", "/opt",
 		"--tmpfs", "/usr/local",
 		"--tmpfs", "/srv",
-		"--bind", reportDir, "/out",
 		"--ro-bind", scriptPath, "/tmp/install.sh",
 		"--setenv", "HOME", "/home/dryrun",
 		"--setenv", "FURE_DRYRUN", "1",
 		"--chdir", "/tmp",
 	}
 
-	// The wrapper script snapshots /home + /root + /tmp + /var + /opt +
-	// /usr/local + /srv AFTER the install, then prints that list + the
-	// install's stdout/stderr to /out.
+	// The wrapper runs the install, then emits a simple tab-framed report
+	// to its stdout (our host report file):
+	//   R<TAB><rc>
+	//   T<TAB><type mode path>   (find -printf output for each tmpfs root)
+	//   E<TAB><stderr line>      (bounded)
 	wrapperScript := `#!/bin/sh
-set +e
-"$1" /tmp/install.sh > /out/stdout.log 2> /out/stderr.log
-RC=$?
-echo $RC > /out/rc
-# Walk every tmpfs root and list what was written. The tmpfs is empty
-# at bwrap-start, so every file we see here is a change the real
-# filesystem would have taken.
-for root in /home /root /tmp /var /opt /usr/local /srv; do
-  find "$root" -mindepth 1 -printf "%y %m %p\n" 2>/dev/null
-done > /out/touched
-exit $RC
-`
+	set +e
+	"$1" /tmp/install.sh > /tmp/.fure-stdout 2> /tmp/.fure-stderr
+	RC=$?
+	printf 'R\t%s\n' "$RC"
+	for root in /home /root /tmp /var /opt /usr/local /srv; do
+	  find "$root" -mindepth 1 -printf 'T\t%y %m %p\n' 2>/dev/null
+	done
+	printf 'E\tBEGIN\n'
+	if [ ! -L /tmp/.fure-stderr ] && [ -f /tmp/.fure-stderr ]; then
+	  head -c 65536 /tmp/.fure-stderr | sed 's/^/E\t/'
+	fi
+	printf 'E\tEND\n'
+	exit $RC
+	`
 	wrapperPath := filepath.Join(sandbox, "wrap.sh")
 	if err := os.WriteFile(wrapperPath, []byte(wrapperScript), 0o755); err != nil {
 		return err
@@ -165,7 +173,7 @@ exit $RC
 	wrap = append(wrap, "--ro-bind", wrapperPath, "/tmp/wrap.sh")
 
 	cmd := exec.Command("bwrap", append(wrap, "/bin/sh", "/tmp/wrap.sh", *shell)...)
-	cmd.Stdout = io.Discard
+	cmd.Stdout = reportFile
 	cmd.Stderr = io.Discard
 
 	done := make(chan error, 1)
@@ -173,7 +181,7 @@ exit $RC
 	select {
 	case err := <-done:
 		if err != nil {
-			// non-zero exit from the script is reported via /out/rc; bwrap
+			// non-zero exit from the script is reported via the R line; bwrap
 			// itself failing (e.g., missing namespace support) surfaces here.
 			if _, ok := err.(*exec.ExitError); !ok {
 				return fmt.Errorf("bwrap: %w", err)
@@ -181,33 +189,44 @@ exit $RC
 		}
 	case <-time.After(*timeout):
 		_ = cmd.Process.Kill()
+		<-done
 		fmt.Printf("fure dryrun: killed after %s\n", *timeout)
 	}
 
-	// Parse the report.
-	rcBytes, _ := os.ReadFile(filepath.Join(reportDir, "rc"))
-	rc := strings.TrimSpace(string(rcBytes))
-
-	touched, _ := os.ReadFile(filepath.Join(reportDir, "touched"))
-	raw := strings.Split(strings.TrimSpace(string(touched)), "\n")
+	// Parse the report we captured directly from the wrapper's stdout.
+	if _, err := reportFile.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	const maxDryrunReport = 16 << 20
+	report, _ := io.ReadAll(io.LimitReader(reportFile, maxDryrunReport))
+	rc := "?"
 	var entries []string
-	for _, e := range raw {
-		if e == "" {
-			continue
-		}
-		// Drop our own staging files — the install.sh and wrap.sh we
-		// bind-mounted at /tmp, plus anything bwrap created under /out.
+	var stderrLines []string
+	for _, line := range strings.Split(string(report), "\n") {
 		switch {
-		case strings.HasSuffix(e, " /tmp/install.sh"),
-			strings.HasSuffix(e, " /tmp/wrap.sh"),
-			strings.Contains(e, " /out"),
-			strings.Contains(e, " /proc"),
-			strings.Contains(e, " /dev"):
-			continue
+		case strings.HasPrefix(line, "R\t"):
+			rc = strings.TrimPrefix(line, "R\t")
+		case strings.HasPrefix(line, "T\t"):
+			e := strings.TrimPrefix(line, "T\t")
+			// Drop our own staging files — the install.sh and wrap.sh we
+			// bind-mounted at /tmp.
+			switch {
+			case strings.HasSuffix(e, " /tmp/install.sh"),
+				strings.HasSuffix(e, " /tmp/wrap.sh"),
+				strings.Contains(e, " /proc"),
+				strings.Contains(e, " /dev"):
+				continue
+			}
+			// Rewrite /home/dryrun → ~/ to show the path on the real system.
+			e = strings.Replace(e, "/home/dryrun", "~", 1)
+			entries = append(entries, e)
+		case strings.HasPrefix(line, "E\t"):
+			e := strings.TrimPrefix(line, "E\t")
+			if e == "BEGIN" || e == "END" {
+				continue
+			}
+			stderrLines = append(stderrLines, e)
 		}
-		// Rewrite /home/dryrun → ~/ to show the path on the real system.
-		e = strings.Replace(e, "/home/dryrun", "~", 1)
-		entries = append(entries, e)
 	}
 	sort.Strings(entries)
 
@@ -221,17 +240,16 @@ exit $RC
 		fmt.Printf("  %s\n", e)
 	}
 	if len(entries) > limit {
-		fmt.Printf("  ... (%d more; see %s)\n", len(entries)-limit, filepath.Join(reportDir, "touched"))
+		fmt.Printf("  ... (%d more)\n", len(entries)-limit)
 	}
 
 	// Print any install errors for visibility.
-	if stderr, _ := os.ReadFile(filepath.Join(reportDir, "stderr.log")); len(stderr) > 0 {
+	if len(stderrLines) > 0 {
 		fmt.Printf("\n--- script stderr (first 80 lines) ---\n")
-		lines := strings.Split(string(stderr), "\n")
-		if len(lines) > 80 {
-			lines = lines[:80]
+		if len(stderrLines) > 80 {
+			stderrLines = stderrLines[:80]
 		}
-		for _, l := range lines {
+		for _, l := range stderrLines {
 			fmt.Printf("  %s\n", l)
 		}
 	}
@@ -260,6 +278,9 @@ func fetchURL(url, path string) error {
 	if resp.StatusCode/100 != 2 {
 		return fmt.Errorf("HTTP %s", resp.Status)
 	}
+	if resp.ContentLength > util.MaxScriptBytes {
+		return fmt.Errorf("script too large: server declared %d bytes (max %d)", resp.ContentLength, util.MaxScriptBytes)
+	}
 	f, tmp, err := util.CreateTempSibling(path, 0o755)
 	if err != nil {
 		return err
@@ -271,13 +292,16 @@ func fetchURL(url, path string) error {
 			_ = os.Remove(tmp)
 		}
 	}()
-	n, err := io.Copy(f, resp.Body)
+	n, err := io.Copy(f, io.LimitReader(resp.Body, util.MaxScriptBytes+1))
 	closeErr := f.Close()
 	if err != nil {
 		return err
 	}
 	if closeErr != nil {
 		return closeErr
+	}
+	if n > util.MaxScriptBytes {
+		return fmt.Errorf("script too large (max %d bytes)", util.MaxScriptBytes)
 	}
 	if resp.ContentLength >= 0 && n != resp.ContentLength {
 		return fmt.Errorf("short read: got %d bytes, server declared %d", n, resp.ContentLength)

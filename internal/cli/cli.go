@@ -53,7 +53,8 @@ Usage:
       --all                          also list ones fure already manages
   fure adopt <name>                bring a discovered install into fure's ledger
       --yes                          don't prompt
-  fure dryrun <name> <url|FILE>    run install in a bwrap sandbox; nothing persists
+  fure dryrun <name> <url>         run install in a bwrap sandbox; nothing persists
+      --from FILE                    use a local script instead of a URL
   fure sandbox install <name> <url|--from FILE>
                                    install into a persistent overlay sandbox
       --entry PATH                   where 'fure sandbox run' should exec from
@@ -1047,8 +1048,14 @@ func cmdUpgrade(args []string) error {
 	if err := fetchForUpgrade(m.Source, tmpPath); err != nil {
 		return fmt.Errorf("upgrade: fetch: %w", err)
 	}
-	newHash, _ := util.SHA256File(tmpPath)
-	if newHash != "" && newHash == m.ScriptSHA256 {
+	newHash, hashErr := util.SHA256File(tmpPath)
+	if hashErr != nil {
+		return fmt.Errorf("upgrade: hash fetched script: %w", hashErr)
+	}
+	if newHash == "" {
+		return fmt.Errorf("upgrade: fetched script could not be hashed")
+	}
+	if newHash == m.ScriptSHA256 {
 		fmt.Printf("fure: %q already up to date (script sha256 matches)\n", name)
 		return nil
 	}
@@ -1067,17 +1074,22 @@ func cmdUpgrade(args []string) error {
 		Source: m.Source, Script: newHash,
 		Note: fmt.Sprintf("script changed %s → %s", abbrev(m.ScriptSHA256, 12), abbrev(newHash, 12)),
 	})
+	// Pin the reinstall to the exact bytes we just fetched, displayed, and
+	// got confirmation for. Without this the installer would re-fetch the
+	// URL and a server could switch the script between review and run.
 	return installer.Install(installer.Options{
-		Name:   name,
-		URL:    m.Source,
-		Yes:    true,
-		Force:  true,
-		Stdout: os.Stdout, Stderr: os.Stderr, Stdin: os.Stdin,
+		Name:           name,
+		URL:            m.Source,
+		ExpectedSHA256: newHash,
+		Yes:            true,
+		Force:          true,
+		Stdout:         os.Stdout, Stderr: os.Stderr, Stdin: os.Stdin,
 	})
 }
 
 // fetchForUpgrade is a local copy of installer.fetch; kept here so the cli
-// doesn't need to export it. Uses the same 60s context deadline.
+// doesn't need to export it. Uses the same 60s context deadline and the
+// same truncation/empty/size guards.
 func fetchForUpgrade(url, dst string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -1085,6 +1097,7 @@ func fetchForUpgrade(url, dst string) error {
 	if err != nil {
 		return err
 	}
+	req.Header.Set("User-Agent", "fure-upgrade")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return err
@@ -1093,13 +1106,31 @@ func fetchForUpgrade(url, dst string) error {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("http %s", resp.Status)
 	}
+	if resp.ContentLength > util.MaxScriptBytes {
+		return fmt.Errorf("script too large: server declared %d bytes (max %d)", resp.ContentLength, util.MaxScriptBytes)
+	}
 	f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	_, err = io.Copy(f, resp.Body)
-	return err
+	n, copyErr := io.Copy(f, io.LimitReader(resp.Body, util.MaxScriptBytes+1))
+	closeErr := f.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if n > util.MaxScriptBytes {
+		return fmt.Errorf("script too large (max %d bytes)", util.MaxScriptBytes)
+	}
+	if resp.ContentLength >= 0 && n != resp.ContentLength {
+		return fmt.Errorf("short read: got %d bytes, server declared %d", n, resp.ContentLength)
+	}
+	if n == 0 {
+		return fmt.Errorf("empty body from %s", url)
+	}
+	return nil
 }
 
 // cmdClean walks every package's backup dir and reports files older than
@@ -1167,32 +1198,55 @@ func cmdClean(args []string) error {
 		fmt.Println("(dry run — pass --yes to actually delete)")
 		return nil
 	}
-	// Group by package so we only rewrite each manifest once.
-	byPkg := map[string]map[string]bool{}
+	// Remove files first, and only clear a manifest reference when the
+	// removal actually succeeded (or the file was already gone). Clearing
+	// on failure loses the only pointer to a still-existing backup; leaving
+	// BackupUnreliable false after a successful removal would make a later
+	// --restore-modified quietly treat a preimage-less Modified entry as a
+	// metadata-only change and report it restored. Mark it unreliable
+	// explicitly so the uninstaller refuses that fallback.
+	removedByPkg := map[string]map[string]bool{}
+	removeErrors := 0
 	for _, c := range cands {
-		if byPkg[c.pkg] == nil {
-			byPkg[c.pkg] = map[string]bool{}
+		err := os.Remove(c.path)
+		if err != nil && !os.IsNotExist(err) {
+			fmt.Fprintf(os.Stderr, "clean: remove %s: %v\n", c.path, err)
+			removeErrors++
+			continue
 		}
-		byPkg[c.pkg][c.backup] = true
-		_ = os.Remove(c.path)
+		if removedByPkg[c.pkg] == nil {
+			removedByPkg[c.pkg] = map[string]bool{}
+		}
+		removedByPkg[c.pkg][c.backup] = true
 	}
-	for pkg, removed := range byPkg {
+	cleaned := 0
+	for _, rm := range removedByPkg {
+		cleaned += len(rm)
+	}
+	for pkg, removed := range removedByPkg {
 		m, err := manifest.Load(pkg)
 		if err != nil {
+			fmt.Fprintf(os.Stderr, "clean: reload %s: %v\n", pkg, err)
 			continue
 		}
 		for i := range m.Files {
 			if removed[m.Files[i].Backup] {
 				m.Files[i].Backup = ""
+				m.Files[i].BackupUnreliable = true
 			}
 		}
-		_ = m.Write()
+		if err := m.Write(); err != nil {
+			fmt.Fprintf(os.Stderr, "clean: update %s manifest: %v\n", pkg, err)
+		}
 	}
 	_ = manifest.AppendJournal(manifest.JournalEntry{
 		Time: time.Now().UTC(), Action: "clean",
-		Note: fmt.Sprintf("pruned %d backups (%s)", len(cands), humanBytes(totalBytes)),
+		Note: fmt.Sprintf("pruned %d backups (%s)", cleaned, humanBytes(totalBytes)),
 	})
-	fmt.Printf("fure: cleaned %d backups (%s)\n", len(cands), humanBytes(totalBytes))
+	fmt.Printf("fure: cleaned %d backups (%s)\n", cleaned, humanBytes(totalBytes))
+	if removeErrors > 0 {
+		return fmt.Errorf("clean: %d backup(s) could not be removed", removeErrors)
+	}
 	return nil
 }
 
@@ -1221,6 +1275,11 @@ func cmdGC(args []string) error {
 	var orphans []string
 	for _, e := range entries {
 		if !e.IsDir() {
+			continue
+		}
+		// Dot dirs are active staging dirs (.staging-<name>-*) from a
+		// concurrent install; never collect them out from under it.
+		if strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
 		if _, ok := idx.Packages[e.Name()]; !ok {
@@ -1384,8 +1443,8 @@ func mergeRoots(userRoots, name string, auto bool) string {
 		parts = append(parts, userRoots)
 	}
 	if auto {
-		home, err := os.UserHomeDir()
-		if err == nil && home != "" {
+		home := paths.EffectiveHome()
+		if home != "" {
 			for _, p := range []string{
 				filepath.Join(home, ".cache", name),
 				filepath.Join(home, ".config", name),

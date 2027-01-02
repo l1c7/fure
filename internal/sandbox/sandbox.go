@@ -97,6 +97,12 @@ func Install(opts InstallOpts) error {
 	if err := paths.ValidName(opts.Name); err != nil {
 		return fmt.Errorf("sandbox install: %w", err)
 	}
+	if err := validateNet(opts.Net); err != nil {
+		return fmt.Errorf("sandbox install: %w", err)
+	}
+	if err := paths.EnsureDataDir(); err != nil {
+		return err
+	}
 	shell := opts.Shell
 	if shell == "" {
 		shell = "bash"
@@ -104,6 +110,9 @@ func Install(opts InstallOpts) error {
 	net := opts.Net
 	if net == "" {
 		net = "none"
+	}
+	if err := validateNet(net); err != nil {
+		return fmt.Errorf("sandbox install: %w", err)
 	}
 
 	dir := paths.SandboxDir(opts.Name)
@@ -127,7 +136,7 @@ func Install(opts InstallOpts) error {
 			return fmt.Errorf("fetch %s: %w", opts.URL, err)
 		}
 	} else {
-		data, err := os.ReadFile(opts.File)
+		data, err := util.ReadFileLimited(opts.File, util.MaxScriptBytes)
 		if err != nil {
 			return err
 		}
@@ -186,6 +195,9 @@ func Run(opts RunOpts) error {
 	if err := paths.ValidName(opts.Name); err != nil {
 		return fmt.Errorf("sandbox run: %w", err)
 	}
+	if err := paths.ValidateRootStore(); err != nil {
+		return err
+	}
 	if _, err := exec.LookPath("bwrap"); err != nil {
 		return fmt.Errorf("bwrap not found — install bubblewrap")
 	}
@@ -203,6 +215,12 @@ func Run(opts RunOpts) error {
 	net := opts.Net
 	if net == "" {
 		net = md.NetDefault
+	}
+	if net == "" {
+		net = "none"
+	}
+	if err := validateNet(net); err != nil {
+		return fmt.Errorf("sandbox run: %w", err)
 	}
 	dir := paths.SandboxDir(opts.Name)
 	home := filepath.Join(dir, "home")
@@ -226,6 +244,9 @@ func Uninstall(name string) error {
 	if err := paths.ValidName(name); err != nil {
 		return fmt.Errorf("sandbox uninstall: %w", err)
 	}
+	if err := paths.ValidateRootStore(); err != nil {
+		return err
+	}
 	dir := paths.SandboxDir(name)
 	if _, err := os.Stat(dir); os.IsNotExist(err) {
 		return nil
@@ -235,6 +256,9 @@ func Uninstall(name string) error {
 
 // List returns the names of installed sandboxes, sorted.
 func List() ([]string, error) {
+	if err := paths.ValidateRootStore(); err != nil {
+		return nil, err
+	}
 	entries, err := os.ReadDir(paths.SandboxesDir())
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -333,6 +357,9 @@ func fetch(url, dst string) error {
 	if resp.StatusCode/100 != 2 {
 		return fmt.Errorf("HTTP %s", resp.Status)
 	}
+	if resp.ContentLength > util.MaxScriptBytes {
+		return fmt.Errorf("script too large: server declared %d bytes (max %d)", resp.ContentLength, util.MaxScriptBytes)
+	}
 	f, tmp, err := util.CreateTempSibling(dst, 0o755)
 	if err != nil {
 		return err
@@ -344,13 +371,16 @@ func fetch(url, dst string) error {
 			_ = os.Remove(tmp)
 		}
 	}()
-	n, err := io.Copy(f, resp.Body)
+	n, err := io.Copy(f, io.LimitReader(resp.Body, util.MaxScriptBytes+1))
 	closeErr := f.Close()
 	if err != nil {
 		return err
 	}
 	if closeErr != nil {
 		return closeErr
+	}
+	if n > util.MaxScriptBytes {
+		return fmt.Errorf("script too large (max %d bytes)", util.MaxScriptBytes)
 	}
 	if resp.ContentLength >= 0 && n != resp.ContentLength {
 		return fmt.Errorf("short read: got %d want %d", n, resp.ContentLength)
@@ -384,15 +414,24 @@ func runWithTimeout(cmd *exec.Cmd, timeout time.Duration) error {
 }
 
 func saveMetadata(name string, md Metadata) error {
+	if err := paths.ValidName(name); err != nil {
+		return err
+	}
+	if err := paths.EnsureDataDir(); err != nil {
+		return err
+	}
 	b, err := json.MarshalIndent(md, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(paths.SandboxDir(name), "fure.json"), b, 0o644)
+	return util.WriteFileAtomic(filepath.Join(paths.SandboxDir(name), "fure.json"), b, 0o644)
 }
 
 func loadMetadata(name string) (*Metadata, error) {
 	if err := paths.ValidName(name); err != nil {
+		return nil, err
+	}
+	if err := paths.ValidateRootStore(); err != nil {
 		return nil, err
 	}
 	b, err := os.ReadFile(filepath.Join(paths.SandboxDir(name), "fure.json"))
@@ -404,6 +443,15 @@ func loadMetadata(name string) (*Metadata, error) {
 		return nil, err
 	}
 	return &md, nil
+}
+
+func validateNet(net string) error {
+	switch net {
+	case "", "none", "share":
+		return nil
+	default:
+		return fmt.Errorf("invalid --net policy %q (want none or share)", net)
+	}
 }
 
 func firstNonEmpty(a, b string) string {
