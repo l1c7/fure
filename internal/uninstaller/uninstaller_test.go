@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/l1c7/fure/internal/manifest"
+	"github.com/l1c7/fure/internal/paths"
 	"github.com/l1c7/fure/internal/util"
 )
 
@@ -889,5 +890,117 @@ func TestUninstallRefusesMetadataFallbackWhenBackupPruned(t *testing.T) {
 	st, _ := os.Stat(rc)
 	if st.Mode().Perm() != 0o600 {
 		t.Fatalf("mode changed via metadata fallback: %o", st.Mode().Perm())
+	}
+}
+
+func TestDriftFailsClosedOnNonRegularOrUnreadable(t *testing.T) {
+	setupTempHome(t)
+	sandbox := t.TempDir()
+	sha, err := func() (string, error) {
+		p := filepath.Join(sandbox, "orig")
+		if err := os.WriteFile(p, []byte("expected"), 0o600); err != nil {
+			return "", err
+		}
+		return util.SHA256File(p)
+	}()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name  string
+		build func(path string) error
+	}{
+		{"fifo", func(path string) error {
+			return syscall.Mkfifo(path, 0o600)
+		}},
+		{"directory", func(path string) error {
+			return os.Mkdir(path, 0o700)
+		}},
+		{"unreadable", func(path string) error {
+			if err := os.WriteFile(path, []byte("expected"), 0o000); err != nil {
+				return err
+			}
+			if os.Geteuid() == 0 {
+				t.Skip("root can read mode 000 files")
+			}
+			return nil
+		}},
+	}
+	for i, tc := range cases {
+		path := filepath.Join(sandbox, tc.name)
+		if err := tc.build(path); err != nil {
+			t.Fatal(err)
+		}
+		name := "drift" + string(rune('a'+i))
+		m := &manifest.Manifest{Name: name, InstalledAt: time.Now().UTC(), Files: []manifest.File{{Path: path, Op: manifest.Created, SHA256: sha}}}
+		if err := m.Write(); err != nil {
+			t.Fatal(err)
+		}
+		idx, _ := manifest.LoadIndex()
+		idx.Upsert(m)
+		if err := idx.Save(); err != nil {
+			t.Fatal(err)
+		}
+		var out, errBuf bytes.Buffer
+		_, err := Uninstall(Options{Name: name, Stdout: &out, Stderr: &errBuf})
+		if err == nil {
+			t.Errorf("%s: Uninstall accepted unverifiable file without drift", tc.name)
+		}
+		if !strings.Contains(errBuf.String(), path) {
+			t.Errorf("%s: drift output did not mention %s: %s", tc.name, path, errBuf.String())
+		}
+	}
+}
+
+func TestSharedOwnershipFailsClosedOnBrokenManifest(t *testing.T) {
+	setupTempHome(t)
+	sandbox := t.TempDir()
+	selfFile := filepath.Join(sandbox, "self")
+	if err := os.WriteFile(selfFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	newPkg(t, "selfpkg", []manifest.File{{Path: selfFile, Op: manifest.Created}})
+	badDir := filepath.Join(paths.PackagesDir(), "broken")
+	if err := os.MkdirAll(badDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badDir, "manifest.json"), []byte("{not json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	_, err := Uninstall(Options{Name: "selfpkg", Stdout: &out, Stderr: &errBuf})
+	if err == nil || !strings.Contains(err.Error(), "shared-file ownership check") {
+		t.Fatalf("Uninstall with corrupt peer manifest = %v, want ownership check error", err)
+	}
+	if _, err := os.Stat(selfFile); err != nil {
+		t.Fatalf("file was deleted despite failed ownership check: %v", err)
+	}
+}
+
+func TestSharedOwnershipScansPackagesWhenIndexMissing(t *testing.T) {
+	setupTempHome(t)
+	sandbox := t.TempDir()
+	shared := filepath.Join(sandbox, "shared")
+	if err := os.WriteFile(shared, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	newPkg(t, "a", []manifest.File{{Path: shared, Op: manifest.Created}})
+	b := &manifest.Manifest{Name: "b", InstalledAt: time.Now().UTC(), Files: []manifest.File{{Path: shared, Op: manifest.Created}}}
+	if err := b.Write(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(paths.IndexFile()); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	rep, err := Uninstall(Options{Name: "a", Stdout: &out, Stderr: &errBuf})
+	if err != nil {
+		t.Fatalf("Uninstall: %v", err)
+	}
+	if _, err := os.Stat(shared); err != nil {
+		t.Fatalf("shared file deleted because missing index hid peer manifest: %v", err)
+	}
+	if len(rep.SkippedShared) != 1 || !strings.Contains(rep.SkippedShared[0], "b") {
+		t.Fatalf("SkippedShared = %v, want owner b", rep.SkippedShared)
 	}
 }

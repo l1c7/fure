@@ -74,15 +74,12 @@ func Uninstall(opts Options) (*Report, error) {
 
 	// Drift pass first. A file is "drifted" if its current content differs
 	// from the recorded SHA for CREATED or from PostSHA256 for MODIFIED.
-	// Missing files are noted separately (not drift).
+	// Missing files are noted separately (not drift). Fail closed: only a
+	// successfully computed matching hash proves a file is unchanged. A
+	// type change, unreadable file, or non-regular file (SHA256File returns
+	// ("", nil)) is treated as unverifiable drift, not as "unchanged".
 	for _, f := range m.Files {
 		if f.IsDir {
-			continue
-		}
-		if !util.Exists(f.Path) {
-			if f.Op == manifest.Created {
-				rep.Missing = append(rep.Missing, f.Path)
-			}
 			continue
 		}
 		var expected string
@@ -95,14 +92,40 @@ func Uninstall(opts Options) (*Report, error) {
 		if expected == "" {
 			continue
 		}
-		cur, _ := util.SHA256File(f.Path)
-		if cur != "" && cur != expected {
+		st, statErr := os.Lstat(f.Path)
+		if statErr != nil {
+			if os.IsNotExist(statErr) {
+				if f.Op == manifest.Created {
+					rep.Missing = append(rep.Missing, f.Path)
+				}
+				continue
+			}
+			// Cannot even stat the path: unknown state must not be treated
+			// as verified unchanged.
+			rep.Drift = append(rep.Drift, f.Path)
+			continue
+		}
+		isRegular := st.Mode().IsRegular()
+		isLink := st.Mode()&os.ModeSymlink != 0
+		if !isRegular && !isLink {
+			// File type changed (directory, FIFO, socket, device, ...).
+			rep.Drift = append(rep.Drift, f.Path)
+			continue
+		}
+		cur, hashErr := util.SHA256File(f.Path)
+		if hashErr != nil || cur == "" {
+			// Hashing failed or the file disappeared/raced to a special
+			// file between Lstat and open. Refuse to assume unchanged.
+			rep.Drift = append(rep.Drift, f.Path)
+			continue
+		}
+		if cur != expected {
 			// Soften drift for the append-and-user-added-more case: if we
 			// have a line-level diff for this file and the current tail
 			// still ends with our appended lines, the user's change is
 			// above our additions. We can revert cleanly without losing
 			// user edits, so don't treat this as drift.
-			if f.Op == manifest.Modified && len(f.AddedLines) > 0 && currentContainsAddedLines(f.Path, f.AddedLines) {
+			if isRegular && f.Op == manifest.Modified && len(f.AddedLines) > 0 && currentContainsAddedLines(f.Path, f.AddedLines) {
 				continue
 			}
 			rep.Drift = append(rep.Drift, f.Path)
@@ -120,7 +143,17 @@ func Uninstall(opts Options) (*Report, error) {
 
 	// Build a set of paths owned by *other* packages so shared files are
 	// kept in place instead of being deleted out from under another install.
-	otherOwners := otherPackageOwners(opts.Name)
+	// An incomplete ownership scan is a hard error: treating "could not
+	// load some manifests" as "nobody else owns this file" would delete
+	// shared files out from under another package.
+	otherOwners, err := otherPackageOwners(opts.Name)
+	if err != nil {
+		rep.Errors = append(rep.Errors, fmt.Sprintf("shared-file ownership check: %v", err))
+		return rep, fmt.Errorf("shared-file ownership check: %w", err)
+	}
+	if err := paths.ValidateRootStore(); err != nil {
+		return rep, err
+	}
 
 	// Pre-pass: classify any files-about-to-be-removed that belong to a
 	// running system service manager (systemd units, cron drops, udev
@@ -655,19 +688,38 @@ func firstForeignOwnedPath(m *manifest.Manifest) (string, string) {
 // otherPackageOwners scans every installed manifest except `self` and
 // returns a map from path -> package names that claim it. Used so an
 // uninstall of one package doesn't delete a file another install also uses.
-func otherPackageOwners(self string) map[string][]string {
+func otherPackageOwners(self string) (map[string][]string, error) {
 	out := map[string][]string{}
 	idx, err := manifest.LoadIndex()
 	if err != nil {
-		return out
+		return nil, fmt.Errorf("load package index: %w", err)
 	}
+	names := map[string]bool{}
 	for name := range idx.Packages {
+		names[name] = true
+	}
+	// Do not rely solely on index.json: if the index is missing/corrupt
+	// (LoadIndex treats a missing file as empty), scanning the package
+	// directory still finds every installed manifest. Any package entry
+	// that cannot be loaded aborts the ownership check rather than
+	// silently treating its files as unowned.
+	entries, rdErr := os.ReadDir(paths.PackagesDir())
+	if rdErr != nil && !os.IsNotExist(rdErr) {
+		return nil, fmt.Errorf("scan package dir: %w", rdErr)
+	}
+	for _, e := range entries {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		names[e.Name()] = true
+	}
+	for name := range names {
 		if name == self {
 			continue
 		}
 		m, err := manifest.Load(name)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("load manifest for %q: %w", name, err)
 		}
 		for _, f := range m.Files {
 			if f.Op == manifest.Created {
@@ -675,7 +727,7 @@ func otherPackageOwners(self string) map[string][]string {
 			}
 		}
 	}
-	return out
+	return out, nil
 }
 
 // servicePlan is what planServiceCleanup computes once from the manifest.

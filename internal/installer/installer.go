@@ -291,6 +291,39 @@ func Install(opts Options) error {
 	// old install (if --force) and promote the staging directory to
 	// the real package directory. From here on, pkgDir and scriptPath
 	// point at the real locations.
+	//
+	// A reinstall is made reversible: snapshot the previous package
+	// (manifest, backups, CREATED files/links/dirs) first so a failed or
+	// interrupted replacement can be withdrawn and the old install
+	// restored instead of leaving the machine with neither working.
+	var reinstall *reinstallSnapshot
+	if oldExists {
+		oldM, err := manifest.Load(opts.Name)
+		if err != nil {
+			return fmt.Errorf("load existing manifest for rollback: %w", err)
+		}
+		reinstall, err = takeReinstallSnapshot(opts.Name, oldM)
+		if err != nil {
+			return fmt.Errorf("prepare reinstall rollback: %w", err)
+		}
+	}
+	keepSnapshot := false
+	defer func() {
+		if reinstall != nil && !keepSnapshot {
+			reinstall.cleanup()
+		}
+	}()
+	rollbackReinstall := func(newManifestWritten bool) error {
+		if reinstall == nil {
+			return nil
+		}
+		if err := reinstall.rollback(opts.Name, newManifestWritten); err != nil {
+			keepSnapshot = true
+			return err
+		}
+		reinstall = nil
+		return nil
+	}
 	if oldExists {
 		fmt.Fprintf(opts.Stdout, "fure: %q exists — uninstalling before reinstall\n", opts.Name)
 		rep, err := uninstaller.Uninstall(uninstaller.Options{
@@ -300,14 +333,29 @@ func Install(opts Options) error {
 			Stderr: opts.Stderr,
 		})
 		if err != nil {
-			return fmt.Errorf("pre-reinstall uninstall: %w", err)
+			rbErr := rollbackReinstall(false)
+			if rbErr != nil {
+				return fmt.Errorf("pre-reinstall uninstall: %v (rollback failed: %v)", err, rbErr)
+			}
+			return fmt.Errorf("pre-reinstall uninstall: %w (previous installation restored)", err)
 		}
 		if rep != nil && rep.StatePreserved {
-			return fmt.Errorf("pre-reinstall uninstall of %q had errors; state preserved so you can inspect it. Fix those first and try again.", opts.Name)
+			rbErr := rollbackReinstall(false)
+			if rbErr != nil {
+				return fmt.Errorf("pre-reinstall uninstall of %q had errors (rollback failed: %v)", opts.Name, rbErr)
+			}
+			return fmt.Errorf("pre-reinstall uninstall of %q had errors; previous installation restored", opts.Name)
 		}
 	}
 	realPkgDir := paths.PackageDir(opts.Name)
 	if err := os.Rename(stagingDir, realPkgDir); err != nil {
+		rbErr := rollbackReinstall(false)
+		if rbErr != nil {
+			return fmt.Errorf("promote staging dir: %v (rollback failed: %v)", err, rbErr)
+		}
+		if oldExists {
+			return fmt.Errorf("promote staging dir: %w (previous installation restored)", err)
+		}
 		return fmt.Errorf("promote staging dir: %w", err)
 	}
 	promoted = true
@@ -388,10 +436,25 @@ func Install(opts Options) error {
 		Prescan: trackerPrescan,
 	}, backupDir)
 	if err != nil {
+		rbErr := rollbackReinstall(false)
+		if rbErr != nil {
+			return fmt.Errorf("tracker: %v (rollback failed: %v)", err, rbErr)
+		}
+		if oldExists {
+			return fmt.Errorf("tracker: %w (previous installation restored)", err)
+		}
 		return fmt.Errorf("tracker: %w", err)
 	}
-	if ctx.Err() != nil {
-		return fmt.Errorf("install: interrupted (%v)", ctx.Err())
+	interrupted := ctx.Err() != nil
+	if res.ExitErr != nil && strings.Contains(res.ExitErr.Error(), "interrupted") {
+		interrupted = true
+	}
+	if interrupted && res.ExitErr == nil {
+		if ctx.Err() != nil {
+			res.ExitErr = fmt.Errorf("install interrupted (%v)", ctx.Err())
+		} else {
+			res.ExitErr = errors.New("install interrupted")
+		}
 	}
 
 	// Post-install snapshot + diff. Daemon detection uses the set of
@@ -445,7 +508,8 @@ func Install(opts Options) error {
 		InstalledAt:        time.Now().UTC(),
 		ScriptSHA256:       scriptHash,
 		InstallFailed:      res.ExitErr != nil,
-		TrackingIncomplete: res.TrackingIncomplete,
+		Interrupted:        interrupted,
+		TrackingIncomplete: res.TrackingIncomplete || interrupted,
 		IoUringSeen:        res.IoUringSeen,
 		EvadedChecks:       res.EvadedChecks,
 		SideEffects:        res.SideEffects,
@@ -538,6 +602,13 @@ func Install(opts Options) error {
 	annotateAddedLines(m, backupDir)
 
 	if err := m.Write(); err != nil {
+		rbErr := rollbackReinstall(false)
+		if rbErr != nil {
+			return fmt.Errorf("write manifest: %v (rollback failed: %v)", err, rbErr)
+		}
+		if oldExists {
+			return fmt.Errorf("write manifest: %w (previous installation restored)", err)
+		}
 		return fmt.Errorf("write manifest: %w", err)
 	}
 
@@ -547,11 +618,20 @@ func Install(opts Options) error {
 		idx.Upsert(m)
 		return nil
 	}); err != nil {
+		rbErr := rollbackReinstall(true)
+		if rbErr != nil {
+			return fmt.Errorf("update index: %v (rollback failed: %v)", err, rbErr)
+		}
+		if oldExists {
+			return fmt.Errorf("update index: %w (previous installation restored)", err)
+		}
 		return err
 	}
 
 	action := "install"
-	if m.InstallFailed {
+	if m.Interrupted {
+		action = "install_interrupted"
+	} else if m.InstallFailed {
 		action = "install_failed"
 	}
 	_ = manifest.AppendJournal(manifest.JournalEntry{
@@ -559,14 +639,34 @@ func Install(opts Options) error {
 		Source: m.Source, Script: m.ScriptSHA256, Files: len(m.Files),
 	})
 
+	// A failed or interrupted replacement is rolled back to the previous
+	// working install. The failed new manifest was written above so the
+	// new side effects could be reversed through the normal uninstaller.
+	if res.ExitErr != nil && reinstall != nil {
+		rbErr := rollbackReinstall(true)
+		if rbErr != nil {
+			return fmt.Errorf("install %q: %v (rollback failed: %v; previous snapshot at %s)", opts.Name, res.ExitErr, rbErr, reinstall.dir)
+		}
+		return fmt.Errorf("install %q: %w (previous installation restored)", opts.Name, res.ExitErr)
+	}
+	if reinstall != nil {
+		reinstall.cleanup()
+		reinstall = nil
+	}
+
 	status := "installed"
-	if m.InstallFailed {
+	if m.Interrupted {
+		status = "interrupted (partial manifest written)"
+	} else if m.InstallFailed {
 		status = "installed (with errors — install script exited non-zero)"
 	}
 	if opts.JSON {
 		writeInstallJSON(opts.Stdout, m, scriptHash)
 	} else {
 		fmt.Fprintf(opts.Stdout, "fure: %s %q — %d tracked files\n", status, opts.Name, len(m.Files))
+		if m.Interrupted {
+			fmt.Fprintln(opts.Stdout, "install was interrupted: the manifest records every observed change so you can uninstall the partial install")
+		}
 		if m.TrackingIncomplete {
 			fmt.Fprintln(opts.Stdout, "tracking was incomplete: the manifest is a lower bound because child processes were still running when the script exited")
 		}
@@ -598,6 +698,7 @@ func writeInstallJSON(w io.Writer, m *manifest.Manifest, scriptHash string) {
 		ScriptSHA256       string    `json:"script_sha256,omitempty"`
 		Files              int       `json:"files"`
 		InstallFailed      bool      `json:"install_failed"`
+		Interrupted        bool      `json:"interrupted"`
 		TrackingIncomplete bool      `json:"tracking_incomplete"`
 	}{
 		Event:              "install",
@@ -607,6 +708,7 @@ func writeInstallJSON(w io.Writer, m *manifest.Manifest, scriptHash string) {
 		ScriptSHA256:       scriptHash,
 		Files:              len(m.Files),
 		InstallFailed:      m.InstallFailed,
+		Interrupted:        m.Interrupted,
 		TrackingIncomplete: m.TrackingIncomplete,
 	}
 	b, _ := json.Marshal(record)

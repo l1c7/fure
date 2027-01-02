@@ -169,6 +169,52 @@ func removeDir(path string) error {
 	return nil
 }
 
+// CopyFileSafe copies a regular file through pinned, symlink-free parent
+// directories and atomically replaces dst. Exported for the installer's
+// reinstall rollback snapshot restore.
+func CopyFileSafe(src, dst string) error {
+	return copyFileSafe(src, dst, true)
+}
+
+// EnsureDirSafe creates path and any missing parents while refusing to
+// traverse symlinked ancestors.
+func EnsureDirSafe(path string, mode os.FileMode) error {
+	fd, err := openSafeDir(path, true, mode)
+	if err != nil {
+		return err
+	}
+	return syscall.Close(fd)
+}
+
+// SymlinkSafe creates a symlink at dst (replacing any existing non-dir
+// entry) without traversing symlinked ancestors.
+func SymlinkSafe(target, dst string) error {
+	p, err := openSafeParent(dst, true)
+	if err != nil {
+		return err
+	}
+	defer p.Close()
+	// Remove a stale file/symlink at the destination. A directory is left
+	// alone so symlinkat fails rather than replacing it.
+	if err := unlinkAt(p.fd, p.base, 0); err != nil && !errors.Is(err, syscall.ENOENT) && !errors.Is(err, syscall.EISDIR) {
+		return &os.PathError{Op: "unlink", Path: dst, Err: err}
+	}
+	targetp, err := syscall.BytePtrFromString(target)
+	if err != nil {
+		return err
+	}
+	basep, err := syscall.BytePtrFromString(p.base)
+	if err != nil {
+		return err
+	}
+	_, _, errno := syscall.Syscall(syscall.SYS_SYMLINKAT,
+		uintptr(unsafe.Pointer(targetp)), uintptr(p.fd), uintptr(unsafe.Pointer(basep)))
+	if errno != 0 {
+		return &os.PathError{Op: "symlink", Path: dst, Err: errno}
+	}
+	return nil
+}
+
 // copyFileSafe copies src to dst, creating dst's parent chain safely when
 // createParent is true, using a temp file in the pinned destination
 // directory and renameat so a pre-existing symlink at dst is replaced

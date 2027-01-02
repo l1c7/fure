@@ -965,3 +965,113 @@ func TestScriptUsesSudoRejectsSymlinkAndFIFO(t *testing.T) {
 		t.Fatal("scriptUsesSudo hung on a FIFO")
 	}
 }
+
+func TestInterruptedInstallWritesPartialManifest(t *testing.T) {
+	skipWithoutStrace(t)
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+	root := setupSandbox(t)
+	prefix := filepath.Join(root, "prefix")
+	if err := os.MkdirAll(prefix, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FR_PREFIX", prefix)
+	script := filepath.Join(root, "install.sh")
+	body := `#!/bin/bash
+mkdir -p "$FR_PREFIX/partial"
+echo changed > "$FR_PREFIX/partial/file"
+kill -INT $PPID
+sleep 5
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	err := Install(Options{Name: "interrupted", File: script, Yes: true, Shell: "bash", Stdout: &out, Stderr: &errBuf, Stdin: strings.NewReader("")})
+	if err == nil {
+		t.Fatal("interrupted Install returned nil")
+	}
+	m, loadErr := manifest.Load("interrupted")
+	if loadErr != nil {
+		t.Fatalf("interrupted install left no manifest: %v\nstdout: %s\nstderr: %s", loadErr, out.String(), errBuf.String())
+	}
+	if !m.Interrupted {
+		t.Error("manifest.Interrupted = false, want true")
+	}
+	if !m.TrackingIncomplete {
+		t.Error("manifest.TrackingIncomplete = false, want true for interrupted install")
+	}
+	if !m.InstallFailed {
+		t.Error("manifest.InstallFailed = false, want true for interrupted install")
+	}
+	found := false
+	for _, f := range m.Files {
+		if f.Path == filepath.Join(prefix, "partial", "file") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("partial file missing from interrupted manifest: %+v", m.Files)
+	}
+}
+
+func TestReinstallFailureRestoresPreviousInstall(t *testing.T) {
+	skipWithoutStrace(t)
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+	root := setupSandbox(t)
+	prefix := filepath.Join(root, "prefix")
+	if err := os.MkdirAll(prefix, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FR_PREFIX", prefix)
+	oldFile := filepath.Join(prefix, "old-tool")
+	oldScript := filepath.Join(root, "old.sh")
+	if err := os.WriteFile(oldScript, []byte("#!/bin/bash\nset -e\necho old-content > \"$FR_PREFIX/old-tool\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	if err := Install(Options{Name: "txn", File: oldScript, Yes: true, Shell: "bash", Stdout: &out, Stderr: &errBuf, Stdin: strings.NewReader("")}); err != nil {
+		t.Fatalf("first install: %v\n%s\n%s", err, out.String(), errBuf.String())
+	}
+	oldManifest, err := manifest.Load("txn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	newScript := filepath.Join(root, "new.sh")
+	if err := os.WriteFile(newScript, []byte("#!/bin/bash\nset -e\necho new-content > \"$FR_PREFIX/old-tool\"\necho stray > \"$FR_PREFIX/new-tool\"\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err = Install(Options{Name: "txn", File: newScript, Yes: true, Force: true, Shell: "bash", Stdout: &out, Stderr: &errBuf, Stdin: strings.NewReader("")})
+	if err == nil {
+		t.Fatal("failed reinstall returned nil")
+	}
+	if !strings.Contains(err.Error(), "previous installation restored") {
+		t.Errorf("reinstall error did not mention restore: %v", err)
+	}
+	if b, readErr := os.ReadFile(oldFile); readErr != nil || string(b) != "old-content\n" {
+		t.Fatalf("old file not restored: %q, %v", b, readErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(prefix, "new-tool")); !os.IsNotExist(statErr) {
+		t.Fatalf("new file from failed reinstall remains: %v", statErr)
+	}
+	got, err := manifest.Load("txn")
+	if err != nil {
+		t.Fatalf("old manifest not restored: %v", err)
+	}
+	if got.ScriptSHA256 != oldManifest.ScriptSHA256 {
+		t.Errorf("manifest script hash = %q, want old %q", got.ScriptSHA256, oldManifest.ScriptSHA256)
+	}
+	idx, err := manifest.LoadIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := idx.Packages["txn"]; !ok {
+		t.Error("old package missing from index after rollback")
+	}
+	if _, err := uninstaller.Uninstall(uninstaller.Options{Name: "txn", Stdout: &out, Stderr: &errBuf}); err != nil {
+		t.Fatalf("uninstall after rollback: %v", err)
+	}
+}

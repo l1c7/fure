@@ -141,6 +141,11 @@ func cmdDryRunImpl(args []string) error {
 		"--tmpfs", "/usr/local",
 		"--tmpfs", "/srv",
 		"--ro-bind", scriptPath, "/tmp/install.sh",
+		"--clearenv",
+		"--setenv", "PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"--setenv", "LANG", "C.UTF-8",
+		"--setenv", "LC_ALL", "C.UTF-8",
+		"--setenv", "TERM", "dumb",
 		"--setenv", "HOME", "/home/dryrun",
 		"--setenv", "FURE_DRYRUN", "1",
 		"--chdir", "/tmp",
@@ -173,6 +178,13 @@ func cmdDryRunImpl(args []string) error {
 	wrap = append(wrap, "--ro-bind", wrapperPath, "/tmp/wrap.sh")
 
 	cmd := exec.Command("bwrap", append(wrap, "/bin/sh", "/tmp/wrap.sh", *shell)...)
+	cmd.Env = []string{
+		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"LANG=C.UTF-8",
+		"LC_ALL=C.UTF-8",
+		"HOME=/tmp",
+		"TERM=dumb",
+	}
 	cmd.Stdout = reportFile
 	cmd.Stderr = io.Discard
 

@@ -3,6 +3,7 @@ package util
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -118,6 +119,9 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 	if _, err := f.Write(data); err != nil {
 		return err
 	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
 	if err := f.Close(); err != nil {
 		return err
 	}
@@ -125,6 +129,16 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	cleanup = false
+	// Best-effort directory fsync so the rename itself survives a crash.
+	// Some filesystems return EINVAL/EROFS for directory fsync; that's not
+	// a reason to fail an otherwise-successful atomic write.
+	if d, err := os.Open(filepath.Dir(path)); err == nil {
+		syncErr := d.Sync()
+		_ = d.Close()
+		if syncErr != nil && !errors.Is(syncErr, syscall.EINVAL) && !errors.Is(syncErr, syscall.EROFS) {
+			return syncErr
+		}
+	}
 	return nil
 }
 

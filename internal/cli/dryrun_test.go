@@ -69,7 +69,7 @@ func TestDryRunShellInjection(t *testing.T) {
 	if err := os.WriteFile(script, []byte("#!/bin/bash\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	injected := "bash; touch /out/injected"
+	injected := "bash; touch /tmp/shell-injected"
 	out := captureStdout(t, func() error {
 		return cmdDryRunImpl([]string{"shellcheck", "--from", script, "--shell", injected, "--keep", "--timeout", "15s"})
 	})
@@ -84,8 +84,15 @@ func TestDryRunShellInjection(t *testing.T) {
 	}
 	sandbox := strings.TrimSpace(rest)
 	t.Cleanup(func() { _ = os.RemoveAll(sandbox) })
+	for _, line := range strings.Split(out, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.Contains(trimmed, "shell-injected") &&
+			(strings.HasPrefix(trimmed, "f ") || strings.HasPrefix(trimmed, "d ") || strings.HasPrefix(trimmed, "l ")) {
+			t.Fatalf("--shell was interpreted by /bin/sh (injected file listed: %q)\n%s", trimmed, out)
+		}
+	}
 	if _, err := os.Stat(filepath.Join(sandbox, "report", "injected")); err == nil {
-		t.Fatalf("--shell was interpreted by /bin/sh (injected file exists)\n%s", out)
+		t.Fatalf("--shell created host report/injected\n%s", out)
 	}
 }
 
@@ -142,5 +149,28 @@ func TestDryRunHostReportNotExposedToScript(t *testing.T) {
 	}
 	if b, err := os.ReadFile(victim); err != nil || string(b) != "TOP_SECRET_HOST_DATA" {
 		t.Fatalf("host victim changed: %q err=%v", b, err)
+	}
+}
+
+func TestDryRunDoesNotInheritHostEnv(t *testing.T) {
+	requireDryRunBwrap(t)
+	t.Setenv("FURE_TEST_HOST_SECRET", "top-secret-value")
+	script := filepath.Join(t.TempDir(), "install.sh")
+	body := "#!/bin/bash\n" +
+		"if [ -n \"$FURE_TEST_HOST_SECRET\" ]; then\n" +
+		"  touch /tmp/env-leaked\n" +
+		"fi\n" +
+		"exit 0\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out := captureStdout(t, func() error {
+		return cmdDryRunImpl([]string{"envcheck", "--from", script, "--timeout", "15s"})
+	})
+	if strings.Contains(out, "env-leaked") {
+		t.Fatalf("sandboxed script inherited host environment variable:\n%s", out)
+	}
+	if !strings.Contains(out, "script rc 0") {
+		t.Fatalf("dryrun did not complete normally:\n%s", out)
 	}
 }

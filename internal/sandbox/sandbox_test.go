@@ -3,6 +3,9 @@ package sandbox
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -237,5 +240,136 @@ func TestSaveMetadataReplacesSymlinkAtomically(t *testing.T) {
 	}
 	if _, err := loadMetadata(name); err != nil {
 		t.Fatalf("loadMetadata after save: %v", err)
+	}
+}
+
+func TestInstallFetchFailurePreservesExistingSandbox(t *testing.T) {
+	withTempFureHome(t)
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "bwrap"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	name := "keepme"
+	oldDir := paths.SandboxDir(name)
+	if err := os.MkdirAll(oldDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(oldDir, "sentinel")
+	if err := os.WriteFile(sentinel, []byte("working"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveMetadata(name, Metadata{Name: name, InstalledAt: time.Now().UTC(), ScriptSHA256: "oldhash", NetDefault: "none"}); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "nope", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	var out, errBuf bytes.Buffer
+	err := Install(InstallOpts{Name: name, URL: srv.URL, Stdout: &out, Stderr: &errBuf})
+	if err == nil {
+		t.Fatal("Install succeeded despite fetch failure")
+	}
+	if b, err := os.ReadFile(sentinel); err != nil || string(b) != "working" {
+		t.Fatalf("existing sandbox data was destroyed by failed fetch: %q, %v", b, err)
+	}
+	md, err := Load(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if md.ScriptSHA256 != "oldhash" {
+		t.Fatalf("old metadata replaced after failed fetch: %q", md.ScriptSHA256)
+	}
+}
+
+func TestInstallFailedReplacementPreservesExistingSandbox(t *testing.T) {
+	withTempFureHome(t)
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "bwrap"), []byte("#!/bin/sh\nexit 7\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	name := "replaceme"
+	oldDir := paths.SandboxDir(name)
+	if err := os.MkdirAll(oldDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(oldDir, "home", "marker")
+	if err := os.MkdirAll(filepath.Dir(sentinel), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sentinel, []byte("old-version"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveMetadata(name, Metadata{Name: name, InstalledAt: time.Now().UTC(), ScriptSHA256: "oldhash", NetDefault: "none"}); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(t.TempDir(), "install.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 7\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	err := Install(InstallOpts{Name: name, File: script, Shell: "/bin/sh", Stdout: &out, Stderr: &errBuf})
+	if err == nil || !strings.Contains(err.Error(), "status 7") {
+		t.Fatalf("Install error = %v, want status 7", err)
+	}
+	if b, err := os.ReadFile(sentinel); err != nil || string(b) != "old-version" {
+		t.Fatalf("existing sandbox overwritten by failed replacement: %q, %v", b, err)
+	}
+	md, err := Load(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if md.ScriptSHA256 != "oldhash" || md.InstallRC != 0 {
+		t.Fatalf("old metadata replaced by failed install: %+v", md)
+	}
+}
+
+func TestSandboxEnvironmentSanitized(t *testing.T) {
+	withTempFureHome(t)
+	bin := t.TempDir()
+	argsOut := filepath.Join(t.TempDir(), "args")
+	envOut := filepath.Join(t.TempDir(), "env")
+	bwrapBody := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > '%s'\nenv > '%s'\nexit 0\n", argsOut, envOut)
+	if err := os.WriteFile(filepath.Join(bin, "bwrap"), []byte(bwrapBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FURE_TEST_HOST_SECRET", "super-secret-token")
+	script := filepath.Join(t.TempDir(), "install.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	if err := Install(InstallOpts{Name: "envtest", File: script, Shell: "/bin/sh", Stdout: &out, Stderr: &errBuf}); err != nil {
+		t.Fatalf("Install: %v\n%s", err, errBuf.String())
+	}
+	envBytes, err := os.ReadFile(envOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(envBytes), "super-secret-token") {
+		t.Fatalf("host secret leaked into sandbox environment:\n%s", envBytes)
+	}
+	argsBytes, err := os.ReadFile(argsOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(argsBytes), "--clearenv") {
+		t.Fatalf("bwrap args missing --clearenv:\n%s", argsBytes)
+	}
+	if err := os.Remove(envOut); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(RunOpts{Name: "envtest", Entry: "/bin/true", Stdout: &out, Stderr: &errBuf}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	envBytes, err = os.ReadFile(envOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(envBytes), "super-secret-token") {
+		t.Fatalf("host secret leaked into sandbox run environment:\n%s", envBytes)
 	}
 }

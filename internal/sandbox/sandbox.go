@@ -116,21 +116,38 @@ func Install(opts InstallOpts) error {
 	}
 
 	dir := paths.SandboxDir(opts.Name)
-	// Wipe any prior sandbox for this name — we're replacing it.
-	if _, err := os.Stat(dir); err == nil {
-		if err := os.RemoveAll(dir); err != nil {
-			return fmt.Errorf("sandbox: clear previous %s: %w", dir, err)
-		}
+	_, statErr := os.Lstat(dir)
+	hadExisting := statErr == nil
+	if statErr != nil && !os.IsNotExist(statErr) {
+		return fmt.Errorf("sandbox: inspect previous %s: %w", dir, statErr)
 	}
-	home := filepath.Join(dir, "home")
-	prefix := filepath.Join(dir, "prefix")
+	if err := os.MkdirAll(paths.SandboxesDir(), 0o755); err != nil {
+		return err
+	}
+
+	// Build the replacement in a sibling staging directory and only swap it
+	// into place after the download and install run have succeeded. The
+	// previous sandbox (including its persistent home/prefix) stays intact
+	// if the fetch or install fails.
+	stagingDir, err := os.MkdirTemp(paths.SandboxesDir(), ".staging-"+opts.Name+"-")
+	if err != nil {
+		return err
+	}
+	promoted := false
+	defer func() {
+		if !promoted {
+			_ = os.RemoveAll(stagingDir)
+		}
+	}()
+	home := filepath.Join(stagingDir, "home")
+	prefix := filepath.Join(stagingDir, "prefix")
 	for _, d := range []string{home, prefix} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return err
 		}
 	}
 
-	scriptPath := filepath.Join(dir, "install.sh")
+	scriptPath := filepath.Join(stagingDir, "install.sh")
 	if opts.URL != "" {
 		if err := fetch(opts.URL, scriptPath); err != nil {
 			return fmt.Errorf("fetch %s: %w", opts.URL, err)
@@ -144,10 +161,16 @@ func Install(opts InstallOpts) error {
 			return err
 		}
 	}
-	scriptHash, _ := util.SHA256File(scriptPath)
+	scriptHash, hashErr := util.SHA256File(scriptPath)
+	if hashErr != nil {
+		return fmt.Errorf("sandbox: hash %s: %w", scriptPath, hashErr)
+	}
+	if scriptHash == "" {
+		return fmt.Errorf("sandbox: hash %s: empty hash", scriptPath)
+	}
 	fmt.Fprintf(opts.Stdout, "fure sandbox: script sha256 = %s\n", scriptHash)
 
-	bw := buildBwrap(dir, home, prefix, opts.Name, net)
+	bw := buildBwrap(stagingDir, home, prefix, opts.Name, net)
 	bw = append(bw,
 		"--ro-bind", scriptPath, "/tmp/install.sh",
 		"--setenv", "FURE_SANDBOX", "1",
@@ -158,6 +181,7 @@ func Install(opts InstallOpts) error {
 
 	fmt.Fprintf(opts.Stdout, "fure sandbox: running install in isolated prefix /opt/%s (HOME=/root, net=%s)\n", opts.Name, net)
 	cmd := exec.Command("bwrap", bw...)
+	cmd.Env = sandboxEnv()
 	cmd.Stdout = opts.Stdout
 	cmd.Stderr = opts.Stderr
 	cmd.Stdin = opts.Stdin
@@ -178,9 +202,21 @@ func Install(opts InstallOpts) error {
 		InstallRC:    rc,
 		NetDefault:   net,
 	}
-	if err := saveMetadata(opts.Name, md); err != nil {
+	if err := writeMetadataAt(stagingDir, md); err != nil {
 		return err
 	}
+	// A failed replacement must not destroy a previously working sandbox.
+	// A first-time failed install is still preserved (with metadata) so it
+	// can be inspected or removed.
+	if rc != 0 && hadExisting {
+		fmt.Fprintf(opts.Stderr, "fure sandbox: install script exited %d — previous sandbox %q preserved\n", rc, opts.Name)
+		return fmt.Errorf("sandbox install %q: install script exited with status %d (previous sandbox preserved)", opts.Name, rc)
+	}
+	if err := promoteSandboxDir(stagingDir, dir, hadExisting); err != nil {
+		return fmt.Errorf("sandbox: promote replacement: %w", err)
+	}
+	promoted = true
+
 	if rc != 0 {
 		fmt.Fprintf(opts.Stderr, "fure sandbox: install script exited %d — sandbox state preserved; run `fure run %s` to try it anyway\n", rc, opts.Name)
 		return fmt.Errorf("sandbox install %q: install script exited with status %d (sandbox state preserved)", opts.Name, rc)
@@ -232,6 +268,7 @@ func Run(opts RunOpts) error {
 	bw = append(bw, opts.Args...)
 
 	cmd := exec.Command("bwrap", bw...)
+	cmd.Env = sandboxEnv()
 	cmd.Stdout = opts.Stdout
 	cmd.Stderr = opts.Stderr
 	cmd.Stdin = opts.Stdin
@@ -331,6 +368,11 @@ func buildBwrap(root, home, prefix, name, net string) []string {
 	bw = append(bw,
 		"--bind", home, "/root",
 		"--bind", prefix, filepath.Join("/opt", name),
+		"--clearenv",
+		"--setenv", "PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"--setenv", "LANG", "C.UTF-8",
+		"--setenv", "LC_ALL", "C.UTF-8",
+		"--setenv", "TERM", "dumb",
 		"--setenv", "HOME", "/root",
 		"--setenv", "USER", "root",
 		"--setenv", "FURE_PREFIX", filepath.Join("/opt", name),
@@ -414,17 +456,64 @@ func runWithTimeout(cmd *exec.Cmd, timeout time.Duration) error {
 }
 
 func saveMetadata(name string, md Metadata) error {
-	if err := paths.ValidName(name); err != nil {
+	if err := paths.EnsureDataDir(); err != nil {
 		return err
 	}
-	if err := paths.EnsureDataDir(); err != nil {
+	return writeMetadataAt(paths.SandboxDir(name), md)
+}
+
+func writeMetadataAt(dir string, md Metadata) error {
+	if err := paths.ValidName(md.Name); err != nil {
 		return err
 	}
 	b, err := json.MarshalIndent(md, "", "  ")
 	if err != nil {
 		return err
 	}
-	return util.WriteFileAtomic(filepath.Join(paths.SandboxDir(name), "fure.json"), b, 0o644)
+	return util.WriteFileAtomic(filepath.Join(dir, "fure.json"), b, 0o644)
+}
+
+// sandboxEnv is the minimal environment bwrap itself receives. The
+// sandboxed child additionally gets --clearenv plus an explicit allowlist
+// in buildBwrap, so host tokens/credentials are never inherited.
+func sandboxEnv() []string {
+	return []string{
+		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"LANG=C.UTF-8",
+		"LC_ALL=C.UTF-8",
+		"HOME=/root",
+		"TERM=dumb",
+	}
+}
+
+// promoteSandboxDir swaps stagingDir into dir. If an old sandbox exists it
+// is renamed aside first and restored when the promotion rename fails.
+func promoteSandboxDir(stagingDir, dir string, hadExisting bool) error {
+	if !hadExisting {
+		if err := os.Rename(stagingDir, dir); err != nil {
+			return err
+		}
+		return nil
+	}
+	parent := filepath.Dir(dir)
+	oldPath, err := os.MkdirTemp(parent, ".old-"+filepath.Base(dir)+"-")
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(oldPath); err != nil {
+		return err
+	}
+	if err := os.Rename(dir, oldPath); err != nil {
+		return err
+	}
+	if err := os.Rename(stagingDir, dir); err != nil {
+		if rollbackErr := os.Rename(oldPath, dir); rollbackErr != nil {
+			return fmt.Errorf("%v (rollback also failed: %v; old sandbox left at %s)", err, rollbackErr, oldPath)
+		}
+		return err
+	}
+	_ = os.RemoveAll(oldPath)
+	return nil
 }
 
 func loadMetadata(name string) (*Metadata, error) {

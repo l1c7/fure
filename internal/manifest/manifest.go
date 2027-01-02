@@ -78,6 +78,11 @@ type Manifest struct {
 	// manifest is still written (so the partial install can be cleaned up)
 	// but `list` surfaces the state and uninstall prints a warning.
 	InstallFailed bool `json:"install_failed,omitempty"`
+	// Interrupted is true when the install was cancelled by a signal/timeout
+	// before the script finished. The manifest is still written with every
+	// observed change and TrackingIncomplete set, so the partial install can
+	// be inspected and reversed instead of vanishing into untracked host state.
+	Interrupted bool `json:"interrupted,omitempty"`
 	// IoUringSeen, EvadedChecks, SideEffects are tracer signals surfaced
 	// at manifest-write so uninstall can tell the user what fure did NOT
 	// capture. IoUringSeen → fs ops via io_uring were invisible to the
@@ -281,6 +286,7 @@ type IndexEntry struct {
 	InstalledAt        time.Time `json:"installed_at"`
 	FileCount          int       `json:"file_count"`
 	InstallFailed      bool      `json:"install_failed,omitempty"`
+	Interrupted        bool      `json:"interrupted,omitempty"`
 	TrackingIncomplete bool      `json:"tracking_incomplete,omitempty"`
 }
 
@@ -327,6 +333,7 @@ func (i *Index) Upsert(m *Manifest) {
 		InstalledAt:        m.InstalledAt,
 		FileCount:          len(m.Files),
 		InstallFailed:      m.InstallFailed,
+		Interrupted:        m.Interrupted,
 		TrackingIncomplete: m.TrackingIncomplete,
 	}
 }

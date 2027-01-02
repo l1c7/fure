@@ -628,7 +628,9 @@ func cmdList(args []string) error {
 			src = "(local)"
 		}
 		status := "ok"
-		if e.InstallFailed {
+		if e.Interrupted {
+			status = "interrupted"
+		} else if e.InstallFailed {
 			status = "failed"
 		}
 		if e.TrackingIncomplete {
@@ -901,6 +903,12 @@ func cmdShow(args []string) error {
 			}
 		}()
 	}
+	if m.Interrupted {
+		defer func() {
+			fmt.Printf("\ninstall interrupted: the script was cancelled before it finished.\n")
+			fmt.Printf("The manifest records the observed partial changes so `fure uninstall` can reverse them.\n")
+		}()
+	}
 	if m.TrackingIncomplete {
 		defer func() {
 			fmt.Printf("\ntracking incomplete: the install script exited while child processes were still running.\n")
@@ -918,7 +926,9 @@ func cmdShow(args []string) error {
 		fmt.Fprintf(w, "script sha256\t%s\n", m.ScriptSHA256)
 	}
 	status := "ok"
-	if m.InstallFailed {
+	if m.Interrupted {
+		status = "install_interrupted"
+	} else if m.InstallFailed {
 		status = "install_failed"
 	}
 	if m.TrackingIncomplete {
